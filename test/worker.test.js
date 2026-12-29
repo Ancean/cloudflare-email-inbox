@@ -7,6 +7,7 @@ class MockKV {
   constructor() {
     this.store = new Map();
     this.listCalls = 0; // counts KV list() scans, to prove cache hits
+    this.deleteCalls = 0;
   }
   async put(key, value) {
     this.store.set(key, String(value));
@@ -17,6 +18,7 @@ class MockKV {
     return type === "json" ? JSON.parse(value) : value;
   }
   async delete(key) {
+    this.deleteCalls++;
     this.store.delete(key);
   }
   async list({ prefix = "", limit = 1000 } = {}) {
@@ -385,34 +387,52 @@ function settingsPost(env, cookie, fields, headers = {}) {
 
 /* ---------------------------- list cache & refresh --------------------------- */
 
-test("list cache: automatic refresh is served from cache, force=1 bypasses it, ?q= is cached per query", async () => {
+test("list cache: repeat refreshes hit the cache, force=1 bypasses it, ?q= is cached per query", async () => {
   const restore = installCacheMock();
   try {
     const env = { MAILBOX: new MockKV() };
     await seedEmail(env, "first", "Body one");
-
-    const first = await worker.fetch(new Request("http://localhost/"), env);
-    assert.match(await first.text(), /first/);
-    const reads = env.MAILBOX.listCalls;
-
-    // New mail arrives; an automatic (non-force) refresh still serves the cache.
     await seedEmail(env, "second", "Body two");
-    const cached = await worker.fetch(new Request("http://localhost/"), env);
-    assert.doesNotMatch(await cached.text(), /second/);
-    assert.equal(env.MAILBOX.listCalls, reads, "cache hit must not scan KV");
+    const reads = env.MAILBOX.listCalls; // seeding also scans for retention
 
-    // Manual refresh bypasses the cache and sees the new mail.
-    const forced = await worker.fetch(new Request("http://localhost/?force=1"), env);
-    assert.match(await forced.text(), /second/);
+    const miss = await worker.fetch(new Request("http://localhost/"), env);
+    assert.match(await miss.text(), /second/);
     assert.equal(env.MAILBOX.listCalls, reads + 1);
 
-    // Search has its own cache key: first lookup scans, second is cached.
-    const search = await worker.fetch(new Request("http://localhost/?q=two"), env);
-    assert.match(await search.text(), /second/);
+    // Automatic refresh with nothing changed: served from cache, no KV scan.
+    const hit = await worker.fetch(new Request("http://localhost/"), env);
+    assert.match(await hit.text(), /second/);
+    assert.equal(env.MAILBOX.listCalls, reads + 1, "cache hit must not scan KV");
+
+    // Manual refresh bypasses the cache.
+    await worker.fetch(new Request("http://localhost/?force=1"), env);
     assert.equal(env.MAILBOX.listCalls, reads + 2);
-    const searchAgain = await worker.fetch(new Request("http://localhost/?q=two"), env);
-    assert.match(await searchAgain.text(), /second/);
-    assert.equal(env.MAILBOX.listCalls, reads + 2);
+
+    // Each search query has its own entry.
+    await worker.fetch(new Request("http://localhost/?q=two"), env);
+    assert.equal(env.MAILBOX.listCalls, reads + 3);
+    await worker.fetch(new Request("http://localhost/?q=two"), env);
+    assert.equal(env.MAILBOX.listCalls, reads + 3);
+  } finally {
+    restore();
+  }
+});
+
+test("list cache: new mail invalidates every cached list (default and ?q=) immediately", async () => {
+  const restore = installCacheMock();
+  try {
+    const env = { MAILBOX: new MockKV() };
+    await seedEmail(env, "first", "alpha");
+    await worker.fetch(new Request("http://localhost/"), env);
+    await worker.fetch(new Request("http://localhost/?q=alpha"), env);
+
+    await seedEmail(env, "second", "beta");
+    const home = await worker.fetch(new Request("http://localhost/"), env);
+    assert.match(await home.text(), /second/);
+    const search = await worker.fetch(new Request("http://localhost/?q=alpha"), env);
+    assert.match(await search.text(), /first/);
+    const searchNew = await worker.fetch(new Request("http://localhost/?q=beta"), env);
+    assert.match(await searchNew.text(), /second/);
   } finally {
     restore();
   }
@@ -819,5 +839,120 @@ test("settings: CF_ZONE_ID that points at another zone is refused", async () => 
     assert.match(await res.text(), /CF_ZONE_ID 对应的 zone 是 other\.com/);
   } finally {
     mock.restore();
+  }
+});
+
+/* --------------------------------- retention --------------------------------- */
+
+// Gives each arrival a distinct, increasing timestamp so key order is arrival order.
+function withMonotonicClock(start = 1_800_000_000_000) {
+  const real = Date.now;
+  let t = start;
+  Date.now = () => (t += 1);
+  return () => {
+    Date.now = real;
+  };
+}
+
+async function storedSubjects(env) {
+  return [...env.MAILBOX.store.keys()]
+    .filter((k) => k.startsWith("mail:"))
+    .sort()
+    .map((k) => JSON.parse(env.MAILBOX.store.get(k)).subject);
+}
+
+test("retention: 105 arrivals leave exactly the newest 100 and delete the oldest 5", async () => {
+  const restoreClock = withMonotonicClock();
+  const restoreCache = installCacheMock();
+  try {
+    const env = { MAILBOX: new MockKV() };
+    for (let i = 0; i < 105; i++) {
+      await seedEmail(env, `mail-${i}`, `body ${i}`);
+    }
+    const subjects = await storedSubjects(env);
+    assert.equal(subjects.length, 100);
+    assert.deepEqual(
+      subjects,
+      Array.from({ length: 100 }, (_, i) => `mail-${i + 5}`),
+      "kept messages must be the newest 100, in arrival order",
+    );
+
+    // The list page and API show only what was kept.
+    const api = await (await worker.fetch(new Request("http://localhost/api/emails"), env)).json();
+    assert.equal(api.count, 100);
+    const page = await (await worker.fetch(new Request("http://localhost/?force=1"), env)).text();
+    assert.match(page, /mail-104/);
+    assert.doesNotMatch(page, /mail-0</);
+  } finally {
+    restoreCache();
+    restoreClock();
+  }
+});
+
+test("retention: at steady state each arrival costs one list, one put and one delete", async () => {
+  const restoreClock = withMonotonicClock();
+  try {
+    const env = { MAILBOX: new MockKV() };
+    for (let i = 0; i < 100; i++) await seedEmail(env, `full-${i}`, "x");
+    assert.equal(env.MAILBOX.store.size, 100);
+
+    const lists = env.MAILBOX.listCalls;
+    const deletes = env.MAILBOX.deleteCalls;
+    await seedEmail(env, "overflow", "x");
+    assert.equal(env.MAILBOX.listCalls - lists, 1, "retention check is a single list");
+    assert.equal(env.MAILBOX.deleteCalls - deletes, 1, "only the single excess message is deleted");
+    assert.equal(env.MAILBOX.store.size, 100);
+    assert.equal((await storedSubjects(env)).at(-1), "overflow");
+  } finally {
+    restoreClock();
+  }
+});
+
+test("retention: a store already over the cap is trimmed on the next arrival", async () => {
+  const restoreClock = withMonotonicClock();
+  try {
+    const env = { MAILBOX: new MockKV() };
+    // 130 legacy messages from before the cap existed (oldest first).
+    for (let i = 0; i < 130; i++) {
+      const ts = String(1_700_000_000_000 + i).padStart(13, "0");
+      env.MAILBOX.store.set(
+        `mail:${ts}-legacy${i}`,
+        JSON.stringify({ id: `legacy${i}`, subject: `legacy-${i}`, receivedAt: new Date(1_700_000_000_000 + i).toISOString() }),
+      );
+    }
+    await seedEmail(env, "newest", "x");
+    const subjects = await storedSubjects(env);
+    assert.equal(subjects.length, 100);
+    assert.equal(subjects.at(-1), "newest");
+    assert.equal(subjects.includes("legacy-30"), false, "oldest legacy messages are removed");
+    assert.equal(subjects.includes("legacy-31"), true);
+  } finally {
+    restoreClock();
+  }
+});
+
+test("retention: a failed delete does not fail delivery and is retried on the next arrival", async () => {
+  const restoreClock = withMonotonicClock();
+  try {
+    const env = { MAILBOX: new MockKV() };
+    for (let i = 0; i < 100; i++) await seedEmail(env, `ok-${i}`, "x");
+
+    const realDelete = env.MAILBOX.delete.bind(env.MAILBOX);
+    let failOnce = true;
+    env.MAILBOX.delete = async (key) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("transient KV error");
+      }
+      return realDelete(key);
+    };
+    // Must resolve normally even though the trim delete failed.
+    await seedEmail(env, "during-error", "x");
+    assert.equal(env.MAILBOX.store.size, 101);
+
+    await seedEmail(env, "after-error", "x");
+    assert.equal(env.MAILBOX.store.size, 100);
+  } finally {
+    restoreClock();
   }
 });

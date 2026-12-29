@@ -27,6 +27,7 @@ import PostalMime from "postal-mime";
 const KEY_PREFIX = "mail:";
 const LIST_LIMIT = 100;
 const SCAN_LIMIT = 1000; // KV list scan cap for this starter project
+const MAX_EMAILS = 100;  // retention cap: only the newest MAX_EMAILS messages are kept
 
 export default {
   async email(message, env, ctx) {
@@ -81,6 +82,18 @@ export default {
       console.error("Failed to store email in KV:", err);
       throw err;
     }
+
+    // Retention and cache invalidation run after the message is safely stored.
+    // A failure here is logged, not thrown, so it can't cause a bounce.
+    try {
+      const removed = await enforceRetention(env);
+      if (removed > 0) {
+        console.log(JSON.stringify({ event: "retention_trimmed", removed, keep: MAX_EMAILS }));
+      }
+    } catch (err) {
+      console.error("Retention check failed (retried on next email):", err);
+    }
+    await invalidateListCache();
 
     console.log(
       JSON.stringify({
@@ -184,7 +197,7 @@ export default {
       if (apiMatch && request.method === "DELETE") {
         const id = safeDecode(apiMatch[1]);
         await env.MAILBOX.delete(KEY_PREFIX + id);
-        await purgeListCache(url);
+        await invalidateListCache();
         return json({ ok: true, deleted: id });
       }
 
@@ -198,7 +211,7 @@ export default {
         // Form-friendly delete from the UI.
         const id = safeDecode(mailMatch[1]);
         await env.MAILBOX.delete(KEY_PREFIX + id);
-        await purgeListCache(url);
+        await invalidateListCache();
         return Response.redirect(new URL("/", url.origin), 303);
       }
 
@@ -260,17 +273,50 @@ async function listRecords(env, rawQ) {
   return filtered.slice(0, LIST_LIMIT);
 }
 
+/* ---------------------- retention: keep newest MAX_EMAILS --------------------- */
+
+// Keys start with a millisecond timestamp, so the KV list (lexicographic,
+// ascending) returns the oldest messages first. Cost per arrival: one list call
+// (names only, no per-key reads) plus one delete per message over the cap,
+// which is normally exactly one. A failed delete is logged and retried on the
+// next arrival. KV listing is eventually consistent, so a brand-new key may
+// occasionally be missed; the next arrival catches up.
+async function enforceRetention(env) {
+  const keys = await listKeys(env);
+  const excess = keys.length - MAX_EMAILS;
+  if (excess <= 0) return 0;
+  const doomed = keys.slice(0, excess);
+  const results = await Promise.allSettled(doomed.map((name) => env.MAILBOX.delete(name)));
+  const failed = results.filter((r) => r.status === "rejected").length;
+  if (failed) console.error(`Retention: ${failed} delete(s) failed, retried on next email`);
+  return excess - failed;
+}
+
 /* ------------------------------ list cache (15 s) ----------------------------- */
 
 const LIST_CACHE_TTL = 15; // seconds; automatic page refreshes are served from here
+const LIST_CACHE_HOST = "https://list-cache.internal";
 
 function listCache() {
   return typeof caches !== "undefined" && caches.default ? caches.default : null;
 }
 
-function listCacheKey(url, q) {
+// Each cached list is keyed by a generation token. Invalidation writes a new
+// token, which makes every cached entry for every ?q= unreachable at once. The
+// old entries simply expire within LIST_CACHE_TTL. No KV operations are needed.
+async function currentGeneration(cache) {
+  try {
+    const hit = await cache.match(new Request(`${LIST_CACHE_HOST}/generation`));
+    if (hit) return await hit.text();
+  } catch (err) {
+    console.error("List cache generation read failed:", err);
+  }
+  return "0";
+}
+
+function listCacheKey(generation, q) {
   return new Request(
-    new URL(`/__cache/list?q=${encodeURIComponent(q)}`, url.origin).toString(),
+    `${LIST_CACHE_HOST}/list?g=${encodeURIComponent(generation)}&q=${encodeURIComponent(q)}`,
   );
 }
 
@@ -279,14 +325,17 @@ async function getList(env, url) {
   const q = (url.searchParams.get("q") || "").trim();
   const force = url.searchParams.get("force") === "1";
   const cache = listCache();
-  const key = listCacheKey(url, q);
 
-  if (cache && !force) {
-    try {
-      const hit = await cache.match(key);
-      if (hit) return await hit.json();
-    } catch (err) {
-      console.error("List cache read failed, falling back to KV:", err);
+  let key = null;
+  if (cache) {
+    key = listCacheKey(await currentGeneration(cache), q);
+    if (!force) {
+      try {
+        const hit = await cache.match(key);
+        if (hit) return await hit.json();
+      } catch (err) {
+        console.error("List cache read failed, falling back to KV:", err);
+      }
     }
   }
 
@@ -296,7 +345,7 @@ async function getList(env, url) {
     items: records.map(toSummary),
   };
 
-  if (cache) {
+  if (cache && key) {
     try {
       await cache.put(
         key,
@@ -314,15 +363,19 @@ async function getList(env, url) {
   return payload;
 }
 
-// Called after a delete. Only the unfiltered list is purged; filtered (?q=)
-// lists may stay stale for at most LIST_CACHE_TTL seconds.
-async function purgeListCache(url) {
+// Called after every change to the mailbox: new mail, trimming, and deletes.
+async function invalidateListCache() {
   const cache = listCache();
   if (!cache) return;
   try {
-    await cache.delete(listCacheKey(url, ""));
+    await cache.put(
+      new Request(`${LIST_CACHE_HOST}/generation`),
+      new Response(`${Date.now()}-${crypto.randomUUID()}`, {
+        headers: { "Cache-Control": "max-age=86400" },
+      }),
+    );
   } catch (err) {
-    console.error("List cache purge failed:", err);
+    console.error("List cache invalidation failed:", err);
   }
 }
 
