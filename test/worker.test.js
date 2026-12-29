@@ -860,21 +860,29 @@ test("settings: same-origin POST is accepted behind a proxy where request.url di
   }
 });
 
-test("settings: a foreign or null Origin is still rejected even with a valid token", async () => {
+test("settings: foreign Origin rejected; literal null Origin relies on the CSRF token", async () => {
   const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret", CF_API_TOKEN: "cf_test_token_xyz" };
   const cookie = await loginCookieFor(env);
   const { html } = await getSettings(env, cookie);
   const csrf = csrfFrom(html);
   const base = { csrf, action: "create_address", newLocal: "x", newDomain: "ids.loc.cc" };
-  const mock = mockCloudflare({});
+  const mock = mockCloudflare({
+    "GET /zones?name=ids.loc.cc": () => ({ result: [{ id: "zone1", name: "ids.loc.cc" }] }),
+    "GET /zones/zone1/email/routing": () => ({ result: { enabled: true } }),
+    "GET /zones/zone1/email/routing/rules": () => ({ result: [] }),
+    "POST /zones/zone1/email/routing/rules": () => ({ result: { id: "r1" } }),
+  });
   try {
     const hdrs = { Host: "ems.ids.loc.cc", "X-Forwarded-Proto": "https" };
     const evil = await settingsPost(env, cookie, base, { ...hdrs, Origin: "https://evil.example" });
     assert.equal(evil.status, 403);
+    // Some browsers send Origin: null for same-site posts; with a valid
+    // token (which a cross-site page cannot read) the post is accepted.
     const nul = await settingsPost(env, cookie, base, { ...hdrs, Origin: "null" });
-    assert.equal(nul.status, 403);
-    assert.match(await nul.text(), /<h1>请求被拒绝<\/h1>/);
-    assert.equal(mock.calls.length, 0);
+    assert.notEqual(nul.status, 403);
+    // Without a valid token, null Origin is still rejected.
+    const nulBad = await settingsPost(env, cookie, { ...base, csrf: "0".repeat(64) }, { ...hdrs, Origin: "null" });
+    assert.equal(nulBad.status, 403);
   } finally {
     mock.restore();
   }

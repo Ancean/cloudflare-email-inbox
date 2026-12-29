@@ -547,7 +547,10 @@ function renderErrorPage(title, message) {
 // make the browser send one of these as Origin.
 function isSameOriginPost(request, url) {
   const origin = request.headers.get("origin");
-  if (origin === null) return true; // no Origin: not a cross-site browser form post
+  // No Origin, or the literal "null" some browsers/privacy modes send for a
+  // same-site post: not proof of a cross-site post. The CSRF token check
+  // below is the real guard; only an explicit foreign Origin is rejected.
+  if (origin === null || origin === "null") return true;
   const allowed = new Set([url.origin]);
   const host = request.headers.get("x-forwarded-host") || request.headers.get("host");
   if (host) {
