@@ -1341,18 +1341,10 @@ function renderNotice(notice) {
 
 function renderRuleTable(listing, csrf, domain) {
   const catchAll = listing.catchAll;
-  // Some API versions also list the catch-all; show it once, in the top row.
-  const listed = listing.rules.filter((r) => !(catchAll && r.id === catchAll.id));
-
-  const catchAllRow = catchAll
-    ? `<tr data-rule="${escapeAttr(catchAll.id || "")}" class="catchall-row">
-        <td><span class="badge-warn">catch-all</span> 所有未匹配到具体规则的邮件</td>
-        <td>${escapeHtml(catchAll.name || "catch-all")}</td>
-        <td>${statusHtml(catchAll.enabled)}</td>
-        <td>${escapeHtml(describeActions(catchAll))}</td>
-        <td class="muted">不可在此删除</td>
-      </tr>`
-    : "";
+  // Catch-all is not shown in the list.
+  const listed = listing.rules.filter(
+    (r) => !(catchAll && r.id === catchAll.id) && !isCatchAllRule(r),
+  );
 
   const rows = listed
     .map((rule) => {
@@ -1381,14 +1373,14 @@ function renderRuleTable(listing, csrf, domain) {
     })
     .join("");
 
-  const count = `共 ${listed.length} 条收信规则${catchAll ? "，另有 catch-all 规则" : ""}（已读取全部分页）。`;
-  if (!catchAll && !rows) {
+  const count = `共 ${listed.length} 条收信规则（已读取全部分页）。`;
+  if (!rows) {
     return `<p class="muted">该域名下暂无 Email Routing 规则。</p>`;
   }
   return `<p class="muted">${escapeHtml(count)}</p>
     <table class="meta-table mail-table">
       <tr><td><strong>收信地址</strong></td><td><strong>规则名</strong></td><td><strong>状态</strong></td><td><strong>动作</strong></td><td><strong>操作</strong></td></tr>
-      ${catchAllRow}${rows}
+      ${rows}
     </table>`;
 }
 

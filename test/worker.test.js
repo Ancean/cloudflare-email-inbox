@@ -970,13 +970,13 @@ test("mailbox: list reads every page of rules (120 rules across 3 pages)", async
     }
     const out = await res.text();
     assert.match(out, /user119@ids\.loc\.cc/);
-    assert.match(out, /共 120 条收信规则，另有 catch-all 规则/);
+    assert.match(out, /共 120 条收信规则/);
   } finally {
     mock.restore();
   }
 });
 
-test("mailbox: catch-all is labelled, shown without a delete button, and cannot be deleted", async () => {
+test("mailbox: catch-all is hidden from the list and cannot be deleted", async () => {
   const { env, cookie, csrf } = await mailboxEnv();
   const mock = mockCloudflareUrl({
     "GET /zones?name=ids.loc.cc": () => ({ result: [ZONE] }),
@@ -986,8 +986,7 @@ test("mailbox: catch-all is labelled, shown without a delete button, and cannot 
   });
   try {
     const { html } = await getSettings(env, cookie);
-    assert.match(html, /catch-all/);
-    // The catch-all row must not have its own delete form.
+    assert.doesNotMatch(html, /所有未匹配到具体规则的邮件/);
     assert.equal((html.match(/value="delete_ask"/g) || []).length, 1, "only the normal rule is deletable");
 
     const res = await settingsPost(env, cookie, { csrf, action: "delete_ask", domain: "ids.loc.cc", ruleId: "catchall1" });
@@ -1095,9 +1094,9 @@ test("mailbox: confirmed delete calls the API for that rule and refreshes the li
     const res = await settingsPost(env, cookie, { csrf, action: "delete_rule", confirmDelete: "1", domain: "ids.loc.cc", ruleId: "r1" });
     const out = await res.text();
     assert.match(out, /已删除 ems@ids\.loc\.cc/);
-    // The deleted rule's row is gone; only the catch-all row remains.
+    // The deleted rule's row is gone.
     assert.doesNotMatch(out, /<td>ems@ids\.loc\.cc<\/td>/);
-    assert.match(out, /共 0 条收信规则，另有 catch-all 规则/);
+    assert.match(out, /暂无 Email Routing 规则/);
     const del = mock.calls.filter((c) => c.key.startsWith("DELETE"));
     assert.equal(del.length, 1);
     assert.equal(del[0].key, "DELETE /zones/zone123/email/routing/rules/r1");
