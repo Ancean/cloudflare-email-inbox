@@ -7,7 +7,7 @@
 - 接收邮件：`email()` 处理器解析发件人、主题、正文、邮件头、附件信息
 - 网页收件箱：列表、全文查看、关键词搜索、删除
 - JSON API：给程序化调用留了口子
-- 可选密码保护：设置 `INBOX_PASSWORD` 后网页需要登录
+- 可选密码保护：设置 `INBOX_PASSWORD` 后打开网页先跳 `/login` 登录页，登录状态用 HttpOnly Cookie 保持，并可退出登录
 - 可选转发：同时把邮件转发一份到你已验证的邮箱
 
 ## 部署步骤
@@ -35,7 +35,15 @@ npx wrangler kv namespace create MAILBOX --preview
 npx wrangler secret put INBOX_PASSWORD
 ```
 
-设置后，打开收件箱网页会要求输入密码（用户名随便填，如 `admin`，密码填你设的）。**强烈建议设置**，否则任何人都能看到你的邮件。或者在第 5 步用 Cloudflare Access 保护，二选一即可，不要裸奔。
+设置后，打开收件箱网页会先跳到 `/login` 登录页，输入你设的密码才能进入收件箱；登录状态通过 HttpOnly Cookie 保持（HMAC-SHA256 签名、7 天有效期），页面右上角有「退出登录」。**强烈建议设置**，否则任何人都能看到你的邮件。或者在第 5 步用 Cloudflare Access 保护，二选一即可，不要裸奔。
+
+登录相关行为：
+
+- **未设置** `INBOX_PASSWORD`：保持原行为，网页不要求登录。
+- **未登录**访问 `/` 或 `/mail/*`：303 跳转到 `/login`（带 `?next=` 原地址）；`/api/*` 返回 401。
+- **登录成功**：写入名为 `inbox_session` 的 Cookie，值为 `过期时间.HMAC签名`，不含明文密码；Cookie 带 `HttpOnly`、`SameSite=Lax`，HTTPS 下自动加 `Secure`。
+- **退出登录**：页面右上角按钮或访问 `/logout`，清除 Cookie 并跳回登录页。注意这是无服务端会话存储的方案，被清除的 Cookie 在到期前本身仍有效；如需让所有会话立即失效，改一次 `INBOX_PASSWORD` 再重新部署。
+- **HTTP Basic Auth 仍然兼容**：任何用户名 + 该密码即可通过（如 `admin` + 密码），方便脚本或旧客户端调用 `/api/*`。
 
 ### 3. 部署 Worker
 
@@ -93,6 +101,8 @@ Hello from local test.'
 
 然后打开 `http://localhost:8787` 就能看到这封邮件。
 
+本地测试登录：若设置了 `INBOX_PASSWORD`，访问 `http://localhost:8787/login` 用密码登录；未设置则直接进收件箱。
+
 ## 接口一览
 
 | 方法 | 路径 | 说明 |
@@ -103,6 +113,9 @@ Hello from local test.'
 | GET | `/api/emails` | JSON 列表（字段：id、from、to、subject、preview…） |
 | GET | `/api/emails/<id>` | JSON 全文（含 text / html / headers / attachments 信息） |
 | DELETE | `/api/emails/<id>` | 删除邮件 |
+| GET | `/login` | 登录页（未登录时跳转目标，支持 `?next=`、`?error=1`） |
+| POST | `/login` | 提交密码，成功后写入会话 Cookie 并跳转 |
+| GET/POST | `/logout` | 清除会话 Cookie 并跳转登录页 |
 | GET | `/health` | 健康检查（无需登录） |
 
 ## 项目结构
@@ -129,6 +142,6 @@ cloudflare-email-inbox/
 
 ## 安全提醒
 
-- 收件箱网页默认**不要**裸露公网：要么设 `INBOX_PASSWORD`，要么用 Cloudflare Access 保护。
+- 收件箱网页默认**不要**裸露公网：要么设 `INBOX_PASSWORD`（启用 `/login` 登录页 + HttpOnly 会话 Cookie），要么用 Cloudflare Access 保护。
 - 页面对所有邮件内容做了 HTML 转义并设置了严格 CSP，邮件里的脚本不会执行。
 - 不要把收件地址公开撒到论坛等地方，这个邮箱没有垃圾邮件过滤，公开后很快会被刷爆（KV 里很快堆满广告）。

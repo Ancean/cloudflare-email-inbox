@@ -12,8 +12,10 @@ import PostalMime from "postal-mime";
  *
  * Optional environment variables:
  * - FORWARD_TO     verified destination address to also forward a copy to
- * - INBOX_PASSWORD if set, the web UI requires HTTP Basic Auth with this password
- *                  (any username, e.g. "admin"). Set with:
+ * - INBOX_PASSWORD if set, the web UI requires login: users sign in on /login
+ *                  with this password and receive an HttpOnly session cookie
+ *                  (HMAC-signed, 7-day expiry). HTTP Basic Auth with any
+ *                  username and this password is still accepted. Set with:
  *                  npx wrangler secret put INBOX_PASSWORD
  */
 
@@ -111,12 +113,39 @@ export default {
         );
       }
 
-      if (!isAuthorized(request, env)) {
-        return unauthorized();
+      // Public auth endpoints.
+      if (url.pathname === "/login") {
+        if (request.method === "GET") {
+          if (await isAuthorized(request, env)) {
+            return Response.redirect(
+              new URL(safeNext(url.searchParams.get("next")), url.origin),
+              303,
+            );
+          }
+          return htmlResponse(renderLogin(url));
+        }
+        if (request.method === "POST") {
+          return await handleLogin(request, env, url);
+        }
+        return htmlResponse(renderNotFound("方法不允许。"), 405);
       }
 
+      if (url.pathname === "/logout") {
+        if (request.method === "GET" || request.method === "POST") {
+          return clearSession(url, env);
+        }
+        return htmlResponse(renderNotFound("方法不允许。"), 405);
+      }
+
+      if (!(await isAuthorized(request, env))) {
+        if (url.pathname.startsWith("/api/")) return unauthorized();
+        return redirectToLogin(url);
+      }
+
+      const showLogout = Boolean(env.INBOX_PASSWORD);
+
       if (request.method === "GET" && url.pathname === "/") {
-        return htmlResponse(await renderList(env, url));
+        return htmlResponse(await renderList(env, url, showLogout));
       }
 
       if (request.method === "GET" && url.pathname === "/api/emails") {
@@ -143,7 +172,7 @@ export default {
       if (mailMatch && request.method === "GET") {
         const record = await getRecord(env, safeDecode(mailMatch[1]));
         if (!record) return htmlResponse(renderNotFound(), 404);
-        return htmlResponse(renderDetail(record));
+        return htmlResponse(renderDetail(record, showLogout));
       }
       if (mailMatch && request.method === "POST") {
         // Form-friendly delete from the UI.
@@ -230,7 +259,7 @@ function toSummary(r) {
 
 /* ----------------------------------- views ---------------------------------- */
 
-async function renderList(env, url) {
+async function renderList(env, url, showLogout = false) {
   const q = (url.searchParams.get("q") || "").trim();
   const records = await listRecords(env, url);
 
@@ -275,10 +304,10 @@ async function renderList(env, url) {
       ${q ? `<a href="/">清除搜索</a>` : ""}
     </form>
     ${records.length ? `<section class="list">${items}</section>` : empty}
-  `);
+  `, { logout: showLogout });
 }
 
-function renderDetail(r) {
+function renderDetail(r, showLogout = false) {
   const attachments = (r.attachments || []).length
     ? `<h2>附件</h2><ul class="attachments">${r.attachments
         .map(
@@ -317,14 +346,17 @@ function renderDetail(r) {
       <button type="submit" class="danger">删除这封邮件</button>
     </form>
     ${headers ? `<details><summary>原始邮件头</summary><table class="meta-table">${headers}</table></details>` : ""}
-  `);
+  `, { logout: showLogout });
 }
 
 function renderNotFound(message = "页面不存在。") {
   return page("未找到", `<h1>未找到</h1><p>${escapeHtml(message)}</p><p><a href="/">返回收件箱</a></p>`);
 }
 
-function page(title, bodyHtml) {
+function page(title, bodyHtml, { logout = false } = {}) {
+  const topbar = logout
+    ? `<div class="topbar"><form method="post" action="/logout"><button type="submit" class="logout">退出登录</button></form></div>`
+    : "";
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -367,10 +399,21 @@ function page(title, bodyHtml) {
   details { margin-top: 24px; }
   summary { cursor: pointer; color: #2563eb; }
   details .meta-table { margin-top: 12px; }
+  .topbar { display: flex; justify-content: flex-end; margin-bottom: 12px; }
+  .logout { background: #fff; color: #475569; border: 1px solid #cbd5e1; }
+  .login-box { max-width: 380px; margin: 56px auto; background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 28px; }
+  .login-box h1 { font-size: 22px; margin: 0 0 8px; }
+  .login-box .muted { margin: 0; }
+  .login-form { display: flex; flex-direction: column; gap: 10px; margin-top: 20px; }
+  .login-form label { font-size: 14px; color: #475569; }
+  .login-form input { padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 15px; }
+  .login-form button { width: 100%; }
+  .login-box .warning { margin-top: 16px; }
 </style>
 </head>
 <body>
 <main>
+${topbar}
 ${bodyHtml}
 </main>
 </body>
@@ -379,8 +422,16 @@ ${bodyHtml}
 
 /* ----------------------------------- auth ----------------------------------- */
 
-function isAuthorized(request, env) {
+const SESSION_COOKIE = "inbox_session";
+const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
+
+async function isAuthorized(request, env) {
   if (!env.INBOX_PASSWORD) return true;
+  if (basicAuthMatches(request, env.INBOX_PASSWORD)) return true;
+  return await sessionCookieValid(request, env.INBOX_PASSWORD);
+}
+
+function basicAuthMatches(request, password) {
   const header = request.headers.get("authorization") || "";
   if (!header.startsWith("Basic ")) return false;
   let decoded;
@@ -391,8 +442,131 @@ function isAuthorized(request, env) {
   }
   const idx = decoded.indexOf(":");
   if (idx < 0) return false;
-  const password = decoded.slice(idx + 1);
-  return password === env.INBOX_PASSWORD;
+  return safeEqual(decoded.slice(idx + 1), password);
+}
+
+async function sessionCookieValid(request, password) {
+  const value = readCookie(request, SESSION_COOKIE);
+  if (!value) return false;
+  const dot = value.lastIndexOf(".");
+  if (dot <= 0) return false;
+  const expiry = value.slice(0, dot);
+  const sig = value.slice(dot + 1);
+  const expiryMs = Number(expiry);
+  if (!Number.isFinite(expiryMs) || expiryMs <= Date.now()) return false;
+  return safeEqual(sig, await signSession(password, expiryMs));
+}
+
+function readCookie(request, name) {
+  const header = request.headers.get("cookie");
+  if (!header) return null;
+  const match = header.match(new RegExp(`(?:^|;\\s*)${name}=([^;]*)`));
+  return match ? match[1] : null;
+}
+
+async function signSession(password, expiryMs) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(String(expiryMs)),
+  );
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function handleLogin(request, env, url) {
+  if (!env.INBOX_PASSWORD) {
+    return Response.redirect(new URL("/", url.origin), 303);
+  }
+  let password = "";
+  let next = "/";
+  try {
+    const form = await request.formData();
+    password = String(form.get("password") ?? "");
+    next = safeNext(form.get("next"));
+  } catch {
+    password = "";
+  }
+  if (!safeEqual(password, env.INBOX_PASSWORD)) {
+    const loginUrl = new URL("/login", url.origin);
+    loginUrl.searchParams.set("error", "1");
+    if (next !== "/") loginUrl.searchParams.set("next", next);
+    return Response.redirect(loginUrl, 303);
+  }
+  const expiresMs = Date.now() + SESSION_TTL_SECONDS * 1000;
+  const cookie = `${expiresMs}.${await signSession(env.INBOX_PASSWORD, expiresMs)}`;
+  return new Response(null, {
+    status: 303,
+    headers: {
+      Location: new URL(next, url.origin).toString(),
+      "Set-Cookie": buildSessionCookie(cookie, SESSION_TTL_SECONDS, url.protocol === "https:"),
+    },
+  });
+}
+
+function clearSession(url, env) {
+  const target = env.INBOX_PASSWORD ? "/login" : "/";
+  return new Response(null, {
+    status: 303,
+    headers: {
+      Location: new URL(target, url.origin).toString(),
+      "Set-Cookie": buildSessionCookie("", 0, url.protocol === "https:"),
+    },
+  });
+}
+
+function buildSessionCookie(value, maxAge, secure) {
+  return `${SESSION_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? "; Secure" : ""}`;
+}
+
+function redirectToLogin(url) {
+  const loginUrl = new URL("/login", url.origin);
+  const next = url.pathname + url.search;
+  if (next && next !== "/") loginUrl.searchParams.set("next", next);
+  return Response.redirect(loginUrl, 303);
+}
+
+function renderLogin(url) {
+  const error = url.searchParams.get("error");
+  const next = safeNext(url.searchParams.get("next"));
+  const errorHtml = error
+    ? `<div class="warning" role="alert">密码错误，请重新输入。</div>`
+    : "";
+  return page("登录", `
+    <div class="login-box">
+      <h1>登录收件箱</h1>
+      <p class="muted">请输入收件箱密码继续。</p>
+      ${errorHtml}
+      <form method="post" action="/login" class="login-form">
+        <input type="hidden" name="next" value="${escapeAttr(next)}" />
+        <label for="password">密码</label>
+        <input type="password" id="password" name="password" autocomplete="current-password" required autofocus />
+        <button type="submit">登录</button>
+      </form>
+    </div>
+  `);
+}
+
+function safeNext(value) {
+  const s = typeof value === "string" ? value.trim() : "";
+  if (!s.startsWith("/") || s.startsWith("//") || s.startsWith("/\\")) return "/";
+  if (s === "/login") return "/";
+  return s;
+}
+
+function safeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
 }
 
 function unauthorized() {
