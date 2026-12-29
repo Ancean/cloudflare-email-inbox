@@ -553,9 +553,10 @@ test("settings: shows defaults and missing-token guidance; POST without token ma
   assert.match(html, /Workers Scripts · Edit/);
   assert.match(html, /wrangler secret put CF_API_TOKEN/);
 
+  const { html: tokenHtml } = await getSettings({ ...env, CF_API_TOKEN: "x" }, cookie);
   const mock = mockCloudflare({});
   try {
-    const res = await settingsPost(env, cookie, { csrf: csrfFrom(html), action: "check", domain: "ids.loc.cc", localPart: "ems", inboxUrl: "https://ems.ids.loc.cc/" });
+    const res = await settingsPost(env, cookie, { csrf: csrfFrom(tokenHtml), action: "check", domain: "ids.loc.cc", localPart: "ems", inboxUrl: "https://ems.ids.loc.cc/" });
     assert.equal(res.status, 400);
     assert.match(await res.text(), /未配置 CF_API_TOKEN/);
     assert.equal(mock.calls.length, 0);
