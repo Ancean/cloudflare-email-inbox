@@ -260,15 +260,16 @@ test("logout clears the session cookie", async () => {
   assert.equal(clear.includes(session), false);
 });
 
-test("HTTP Basic Auth still works when INBOX_PASSWORD is set", async () => {
+test("HTTP Basic Auth works for /api/* only, so web logout cannot be undone by cached credentials", async () => {
   const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret" };
 
   const creds = Buffer.from("admin:s3cret").toString("base64");
-  const allowed = await worker.fetch(
+  const web = await worker.fetch(
     new Request("http://localhost/", { headers: { Authorization: `Basic ${creds}` } }),
     env,
   );
-  assert.equal(allowed.status, 200);
+  assert.equal(web.status, 303);
+  assert.equal(new URL(web.headers.get("location"), "http://localhost").pathname, "/login");
 
   const api = await worker.fetch(
     new Request("http://localhost/api/emails", { headers: { Authorization: `Basic ${creds}` } }),

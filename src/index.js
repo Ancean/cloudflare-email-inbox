@@ -155,7 +155,9 @@ export default {
         return htmlResponse(renderNotFound("方法不允许。"), 405);
       }
 
-      if (!(await isAuthorized(request, env))) {
+      // Basic Auth only for /api/*: browsers cache Basic credentials and keep
+      // resending them, which would make web logout impossible.
+      if (!(await isAuthorized(request, env, url.pathname.startsWith("/api/")))) {
         if (url.pathname.startsWith("/api/")) return unauthorized();
         return redirectToLogin(url);
       }
@@ -562,7 +564,7 @@ function isSameOriginPost(request, url) {
 
 function page(title, bodyHtml, { logout = false, script = "", scriptNonce = "" } = {}) {
   const topbar = logout
-    ? `<div class="topbar"><a class="topbar-link" href="/settings">设置</a><form method="post" action="/logout" class="inline-form"><button type="submit" class="logout">退出登录</button></form></div>`
+    ? `<div class="topbar"><a class="topbar-link" href="/">返回收件箱</a><a class="topbar-link" href="/settings">设置</a><form method="post" action="/logout" class="inline-form"><button type="submit" class="logout">退出登录</button></form></div>`
     : "";
   const scriptTag = script
     ? `<script nonce="${escapeAttr(scriptNonce)}">${script}</script>`
@@ -662,9 +664,9 @@ ${scriptTag}
 const SESSION_COOKIE = "inbox_session";
 const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
 
-async function isAuthorized(request, env) {
+async function isAuthorized(request, env, allowBasic = false) {
   if (!env.INBOX_PASSWORD) return true;
-  if (basicAuthMatches(request, env.INBOX_PASSWORD)) return true;
+  if (allowBasic && basicAuthMatches(request, env.INBOX_PASSWORD)) return true;
   return await sessionCookieValid(request, env.INBOX_PASSWORD);
 }
 
@@ -759,7 +761,8 @@ function clearSession(url, env) {
 }
 
 function buildSessionCookie(value, maxAge, secure) {
-  return `${SESSION_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? "; Secure" : ""}`;
+  const expires = maxAge === 0 ? "; Expires=Thu, 01 Jan 1970 00:00:00 GMT" : "";
+  return `${SESSION_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${expires}${secure ? "; Secure" : ""}`;
 }
 
 function redirectToLogin(url) {
