@@ -1115,7 +1115,7 @@ async function checkStatus(env, cfg) {
       const routing = await cfApi(env, "GET", `/zones/${ctx.zoneId}/email/routing`);
       return routing.enabled
         ? pass("已开启")
-        : fail("未开启（一键配置会开启，并修改该域名的 MX 记录）");
+        : fail("未开启");
     }),
   );
 
@@ -1270,7 +1270,7 @@ async function createMailbox(env, domain, localPart) {
   const routing = await cfApi(env, "GET", `/zones/${zone.id}/email/routing`);
   if (!routing.enabled) {
     return fail(
-      `${domain} 的 Email Routing 尚未开启，无法新建邮箱。请先在上方「一键配置」中开启（会修改 MX 记录，需要确认）。`,
+      `${domain} 的 Email Routing 尚未开启，无法新建邮箱。请先在 Cloudflare 控制台开启。`,
     );
   }
 
@@ -1447,7 +1447,7 @@ function renderMailboxSection(env, csrf, mailbox) {
       <label for="new-domain">域名</label>
       <input id="new-domain" name="newDomain" type="text" value="${escapeAttr(domain)}" required />
       <div class="actions-row"><button type="submit">新建邮箱</button></div>
-      <p class="muted">会创建一条 Custom address 规则，把该地址的邮件发送到本 Worker。地址已存在时不会覆盖。该域名的 Email Routing 未开启时无法新建，请先使用上方「一键配置」。</p>
+      <p class="muted">会创建一条 Custom address 规则，把该地址的邮件发送到本 Worker。地址已存在时不会覆盖。该域名的 Email Routing 未开启时无法新建，请先在 Cloudflare 控制台开启。</p>
     </form>`;
 }
 
@@ -1673,35 +1673,13 @@ async function renderSettings(
         .join("")}</ul></div>`
     : "";
 
-  const formHtml = disabled
-    ? ""
-    : `<form method="post" action="/settings" class="settings-form">
-        <input type="hidden" name="csrf" value="${escapeAttr(csrf)}" />
-        <label for="domain">域名（Cloudflare zone）</label>
-        <input id="domain" name="domain" type="text" value="${escapeAttr(values.domain)}" required />
-        <label for="localPart">收信地址的本地部分（@ 前面的部分）</label>
-        <input id="localPart" name="localPart" type="text" value="${escapeAttr(values.localPart)}" required />
-        <label for="inboxUrl">收件箱访问地址（会绑定为 Worker 自定义域名）</label>
-        <input id="inboxUrl" name="inboxUrl" type="url" value="${escapeAttr(values.inboxUrl)}" required />
-        <div class="actions-row">
-          <button type="submit" name="action" value="check">检查状态</button>
-        </div>
-        <div class="alert-danger">
-          <strong>⚠ 一键配置会修改域名的 DNS（MX 记录）</strong>
-          <p>开启 Email Routing 时，Cloudflare 会添加并锁定该域名的 MX 与 SPF 记录。如果这个域名原本在用其他邮箱服务（如 Google Workspace、企业邮箱），现有邮件的收发可能中断。</p>
-          <label class="check-row"><input type="checkbox" name="confirm" value="1" /> 我已知晓，并确认修改 ${escapeHtml(values.domain)} 的 MX 记录</label>
-          <button type="submit" name="action" value="apply" class="danger-solid">一键配置</button>
-        </div>
-      </form>`;
-
   return page(
     "域名邮箱设置",
     `<h1>域名邮箱设置</h1>
-    <p class="muted">通过 Cloudflare API 检查并配置收信域名，并管理收信地址。凭据只从 Worker 的 secret / 变量读取，页面不会显示 API Token。</p>
+    <p class="muted">通过 Cloudflare API 管理收信地址。凭据只从 Worker 的 secret / 变量读取，页面不会显示 API Token。</p>
     ${disabledHtml}
     ${tokenHtml}
     ${errorHtml}
-    ${formHtml}
     ${renderOutcome(outcome)}
     ${renderMailboxSection(env, csrf, mailbox)}`,
     { logout: !disabled },

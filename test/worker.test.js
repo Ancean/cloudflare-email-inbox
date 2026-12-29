@@ -547,9 +547,7 @@ test("settings: shows defaults and missing-token guidance; POST without token ma
   const cookie = await loginCookieFor(env);
   const { status, html } = await getSettings(env, cookie);
   assert.equal(status, 200);
-  assert.match(html, /value="ids\.loc\.cc"/);
-  assert.match(html, /value="ems"/);
-  assert.match(html, /value="https:\/\/ems\.ids\.loc\.cc\/"/);
+  assert.doesNotMatch(html, /一键配置|检查状态/);
   assert.match(html, /未配置 CF_API_TOKEN/);
   assert.match(html, /Email Routing Rules · Edit/);
   assert.match(html, /Workers Scripts · Edit/);
@@ -1054,7 +1052,7 @@ test("mailbox: create asks the user to enable Email Routing first when it is off
   });
   try {
     const res = await settingsPost(env, cookie, { csrf, action: "create_address", newLocal: "hello", newDomain: "ids.loc.cc" });
-    assert.match(await res.text(), /尚未开启，无法新建邮箱。请先在上方「一键配置」中开启/);
+    assert.match(await res.text(), /尚未开启，无法新建邮箱。请先在 Cloudflare 控制台开启/);
     assert.equal(mock.calls.some((c) => c.key.startsWith("POST")), false);
   } finally {
     mock.restore();
