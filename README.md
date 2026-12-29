@@ -78,9 +78,11 @@ npx wrangler secret put INBOX_PASSWORD
    | 范围 | 权限 | 用途 |
    | ---- | ---- | ---- |
    | Zone | Zone · Read | 按域名查找 zone |
+   | Zone | Zone Settings · Read | 读取 Email Routing 是否开启 |
    | Zone | Zone Settings · Edit | 开启 Email Routing |
    | Zone | DNS · Edit | 写入 MX / SPF 记录 |
-   | Zone | Email Routing Rules · Edit | 创建收信路由规则 |
+   | Zone | Email Routing Rules · Read | 列出收信路由规则与 catch-all 规则 |
+   | Zone | Email Routing Rules · Edit | 创建、删除收信路由规则 |
    | Account | Workers Scripts · Edit | 绑定 Worker 自定义域名 |
 
 3. **Zone Resources** 选择该域名（如 `ids.loc.cc` 所在的 zone）；**Account Resources** 选择你的账户。
@@ -161,6 +163,20 @@ Hello from local test.'
 
 本地测试登录：若设置了 `INBOX_PASSWORD`，访问 `http://localhost:8787/login` 用密码登录；未设置则直接进收件箱。
 
+### 邮箱地址管理
+
+设置页下半部分列出并管理该域名（默认 `ids.loc.cc`，可在页面输入其他域名）的收信地址：
+
+- **列表**：打开设置页或点击「刷新列表」时，调用 `GET /zones/{zone_id}/email/routing/rules` 分页（每页 50 条）读取全部规则，直到 `result_info.total_count` 读完为止，不只读第一页。每条显示收信地址、规则名、启用/停用状态与动作（发送到 Worker、转发到邮箱、丢弃等）。catch-all 规则单独用「catch-all」标签标出，读取接口为 `GET /zones/{zone_id}/email/routing/rules/catch_all`。
+- **新建**：填写本地部分（默认 `ems`）和域名，创建一条 Custom address 规则（`matchers: literal to=<地址>`，`actions: worker=cloudflare-email-inbox`）。
+  - 地址已存在时直接提示，**不覆盖**已有规则；
+  - Email Routing 未开启时提示先使用「一键配置」开启（需勾选 MX 修改确认）。
+- **删除**：每条普通规则都有「删除」按钮，点击后进入确认页，写明将删除的地址（如 `ems@ids.loc.cc`），再次点击「确认删除」才会调用 `DELETE /zones/{zone_id}/email/routing/rules/{rule_id}`。
+  - 删除前会重新读取规则，只允许删除本域名（地址以 `@域名` 结尾）下的规则；
+  - 删除失败时原样显示 Cloudflare 返回的错误码与信息；
+  - **catch-all 规则不提供删除按钮**，直接提交其 ID 也会被拒绝。社区反馈显示规则接口删除 catch-all 会返回错误（code 2020），因此这里不提供删除，如需更改请在 Cloudflare 控制台处理。
+- 每次新建或删除后会重新读取列表，显示最新状态。所有操作都需要登录并通过 CSRF 校验，API Token 不会在页面中显示。
+
 ## 邮件保留策略
 
 收件箱最多保留**最新 100 封**邮件。每封新邮件存入 KV 后，Worker 会检查总数，超出部分按收信时间从旧到新删除。
@@ -182,7 +198,7 @@ Hello from local test.'
 | GET | `/api/emails/<id>` | JSON 全文（含 text / html / headers / attachments 信息） |
 | DELETE | `/api/emails/<id>` | 删除邮件 |
 | GET | `/settings` | 域名邮箱设置页（需登录；未设置 `INBOX_PASSWORD` 时禁用） |
-| POST | `/settings` | 检查状态（`action=check`）或一键配置（`action=apply`，需 `confirm=1`）；需表单 CSRF 令牌 |
+| POST | `/settings` | 检查状态（`action=check`）、一键配置（`action=apply`，需 `confirm=1`）、新建邮箱（`action=create_address`）、删除邮箱（`action=delete_ask` 出确认页，`action=delete_rule` 且 `confirmDelete=1` 才真正删除）；需表单 CSRF 令牌 |
 | GET | `/login` | 登录页（未登录时跳转目标，支持 `?next=`、`?error=1`） |
 | POST | `/login` | 提交密码，成功后写入会话 Cookie 并跳转 |
 | GET/POST | `/logout` | 清除会话 Cookie 并跳转登录页 |

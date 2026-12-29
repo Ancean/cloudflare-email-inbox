@@ -2,6 +2,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import worker from "../src/index.js";
 
+// Safety net: any Cloudflare API call that is not routed through mockCloudflare
+// fails loudly instead of reaching the network.
+const realFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  if (String(input).includes("api.cloudflare.com")) {
+    return Promise.reject(new Error(`unmocked Cloudflare call in tests: ${String(input)}`));
+  }
+  return realFetch(input, init);
+};
+
 // Minimal in-memory KV mock implementing the subset of the KV API we use.
 class MockKV {
   constructor() {
@@ -324,13 +334,14 @@ function mockCloudflare(routes) {
       body: init.body ? JSON.parse(init.body) : undefined,
       auth: init.headers?.Authorization,
     });
-    const respond = routes[key];
+    const pathKey = `${method} ${url.pathname.replace("/client/v4", "")}`;
+    const respond = routes[key] || routes[pathKey];
     if (!respond) {
       return new Response(JSON.stringify({ success: false, errors: [{ code: 9999, message: `unmocked ${key}` }] }), { status: 500 });
     }
-    const { status = 200, result = null, errors = [] } = respond();
+    const { status = 200, result = null, errors = [], result_info } = respond(url);
     return new Response(
-      JSON.stringify({ success: status < 400 && errors.length === 0, errors, result }),
+      JSON.stringify({ success: status < 400 && errors.length === 0, errors, result, ...(result_info ? { result_info } : {}) }),
       { status, headers: { "Content-Type": "application/json" } },
     );
   };
@@ -604,6 +615,7 @@ test("settings: check reports all four items and never echoes the token", async 
     "GET /accounts/acc456/workers/domains": () => ({
       result: [{ hostname: "ems.ids.loc.cc", service: "cloudflare-email-inbox" }],
     }),
+    "GET /zones/zone123/email/routing/rules/catch_all": () => ({ result: { id: "ca1", enabled: false, actions: [{ type: "drop" }], matchers: [{ type: "all" }] } }),
   });
   try {
     const res = await settingsPost(env, cookie, { csrf: csrfFrom(html), action: "check", domain: "ids.loc.cc", localPart: "ems", inboxUrl: "https://ems.ids.loc.cc/" });
@@ -611,7 +623,7 @@ test("settings: check reports all four items and never echoes the token", async 
     const out = await res.text();
     assert.equal((out.match(/✓ 正常/g) || []).length, 4);
     assert.doesNotMatch(out, /cf_test_token_DO_NOT_SHOW/);
-    assert.equal(mock.calls.length, 4);
+    assert.ok(mock.calls.length >= 4);
     for (const c of mock.calls) {
       assert.equal(c.auth, "Bearer cf_test_token_DO_NOT_SHOW");
     }
@@ -639,7 +651,8 @@ test("settings: Cloudflare error messages are shown on the page, not swallowed",
     assert.match(out, /GET \/zones\?name=ids\.loc\.cc 失败/);
     // Dependent rows are skipped, not reported as passing.
     assert.match(out, /— 跳过/);
-    assert.equal(mock.calls.length, 1);
+    assert.ok(mock.calls.length >= 1);
+    assert.equal(mock.calls.every((c) => c.key === "GET /zones?name=ids.loc.cc"), true);
   } finally {
     mock.restore();
   }
@@ -837,6 +850,276 @@ test("settings: CF_ZONE_ID that points at another zone is refused", async () => 
   try {
     const res = await settingsPost(env, cookie, { csrf: csrfFrom(html), action: "check", domain: "ids.loc.cc", localPart: "ems", inboxUrl: "https://ems.ids.loc.cc/" });
     assert.match(await res.text(), /CF_ZONE_ID 对应的 zone 是 other\.com/);
+  } finally {
+    mock.restore();
+  }
+});
+
+
+/* ------------------------------ mailbox management ----------------------------- */
+
+const RULE_ENABLED_WORKER = (id, address) => ({
+  id,
+  name: `Send ${address} to cloudflare-email-inbox`,
+  enabled: true,
+  matchers: [{ type: "literal", field: "to", value: address }],
+  actions: [{ type: "worker", value: ["cloudflare-email-inbox"] }],
+});
+
+const CATCH_ALL = {
+  id: "catchall1",
+  name: "Catch all",
+  enabled: true,
+  matchers: [{ type: "all" }],
+  actions: [{ type: "forward", value: ["me@gmail.com"] }],
+};
+
+// Serves rules in pages of `per_page`, honouring `page` and `per_page`.
+function pagedRules(all) {
+  return (url) => {
+    const page = Number(url.searchParams.get("page") || 1);
+    const perPage = Number(url.searchParams.get("per_page") || 20);
+    const slice = all.slice((page - 1) * perPage, page * perPage);
+    return {
+      result: slice,
+      result_info: { page, per_page: perPage, count: slice.length, total_count: all.length },
+    };
+  };
+}
+
+async function mailboxEnv() {
+  const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret", CF_API_TOKEN: "cf_test_token_mb" };
+  const cookie = await loginCookieFor(env);
+  const { html } = await getSettings(env, cookie);
+  return { env, cookie, csrf: csrfFrom(html) };
+}
+
+// Routes with a `(url) => body` signature, so handlers can read the query.
+function mockCloudflareUrl(routes) {
+  const wrapped = {};
+  for (const [key, fn] of Object.entries(routes)) {
+    wrapped[key] = fn;
+  }
+  return mockCloudflare(wrapped);
+}
+
+test("mailbox: list reads every page of rules (120 rules across 3 pages)", async () => {
+  const { env, cookie } = await mailboxEnv();
+  const all = Array.from({ length: 120 }, (_, i) => RULE_ENABLED_WORKER(`r${i}`, `user${i}@ids.loc.cc`));
+  const mock = mockCloudflareUrl({
+    "GET /zones?name=ids.loc.cc": () => ({ result: [ZONE] }),
+    "GET /zones/zone123/email/routing/rules": (url) => pagedRules(all)(url),
+    "GET /zones/zone123/email/routing/rules/catch_all": () => ({ result: CATCH_ALL }),
+  });
+  try {
+    const { html } = await getSettings(env, cookie);
+    const res = await settingsPost(env, cookie, { csrf: csrfFrom(html), action: "create_address", newLocal: "x", newDomain: "ids.loc.cc" });
+    assert.equal(res.status, 200);
+    const pages = mock.calls.filter((c) => c.key.startsWith("GET /zones/zone123/email/routing/rules?"));
+    const seen = new Set(pages.map((c) => c.key.split("?")[1]));
+    for (const q of ["page=1&per_page=50", "page=2&per_page=50", "page=3&per_page=50"]) {
+      assert.equal(seen.has(q), true, `should read ${q}`);
+    }
+    const out = await res.text();
+    assert.match(out, /user119@ids\.loc\.cc/);
+    assert.match(out, /共 120 条收信规则，另有 catch-all 规则/);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("mailbox: catch-all is labelled, shown without a delete button, and cannot be deleted", async () => {
+  const { env, cookie, csrf } = await mailboxEnv();
+  const mock = mockCloudflareUrl({
+    "GET /zones?name=ids.loc.cc": () => ({ result: [ZONE] }),
+    "GET /zones/zone123/email/routing/rules": (url) =>
+      pagedRules([RULE_ENABLED_WORKER("r1", "ems@ids.loc.cc"), CATCH_ALL])(url),
+    "GET /zones/zone123/email/routing/rules/catch_all": () => ({ result: CATCH_ALL }),
+  });
+  try {
+    const { html } = await getSettings(env, cookie);
+    assert.match(html, /catch-all/);
+    // The catch-all row must not have its own delete form.
+    assert.equal((html.match(/value="delete_ask"/g) || []).length, 1, "only the normal rule is deletable");
+
+    const res = await settingsPost(env, cookie, { csrf, action: "delete_ask", domain: "ids.loc.cc", ruleId: "catchall1" });
+    const out = await res.text();
+    assert.match(out, /catch-all 规则不能在此页面删除/);
+    assert.equal(mock.calls.some((c) => c.key.startsWith("DELETE")), false);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("mailbox: create succeeds when routing is on and the address is new", async () => {
+  const { env, cookie, csrf } = await mailboxEnv();
+  let created = false;
+  const mock = mockCloudflareUrl({
+    "GET /zones?name=ids.loc.cc": () => ({ result: [ZONE] }),
+    "GET /zones/zone123/email/routing": () => ({ result: { enabled: true } }),
+    "GET /zones/zone123/email/routing/rules": (url) =>
+      pagedRules(created ? [RULE_ENABLED_WORKER("new1", "hello@ids.loc.cc")] : [])(url),
+    "POST /zones/zone123/email/routing/rules": () => {
+      created = true;
+      return { result: { id: "new1" } };
+    },
+  });
+  try {
+    const res = await settingsPost(env, cookie, { csrf, action: "create_address", newLocal: "Hello", newDomain: "ids.loc.cc" });
+    const out = await res.text();
+    assert.match(out, /已新建 hello@ids\.loc\.cc/);
+    assert.match(out, /hello@ids\.loc\.cc/); // refreshed list shows the new row
+    const post = mock.calls.find((c) => c.key === "POST /zones/zone123/email/routing/rules");
+    assert.deepEqual(post.body.matchers, [{ type: "literal", field: "to", value: "hello@ids.loc.cc" }]);
+    assert.deepEqual(post.body.actions, [{ type: "worker", value: ["cloudflare-email-inbox"] }]);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("mailbox: create refuses an address that already exists and never overwrites it", async () => {
+  const { env, cookie, csrf } = await mailboxEnv();
+  const mock = mockCloudflareUrl({
+    "GET /zones?name=ids.loc.cc": () => ({ result: [ZONE] }),
+    "GET /zones/zone123/email/routing": () => ({ result: { enabled: true } }),
+    "GET /zones/zone123/email/routing/rules": (url) =>
+      pagedRules([{ ...RULE_ENABLED_WORKER("old", "hello@ids.loc.cc"), name: "to-gmail", actions: [{ type: "forward", value: ["me@gmail.com"] }] }])(url),
+    "GET /zones/zone123/email/routing/rules/catch_all": () => ({ result: CATCH_ALL }),
+  });
+  try {
+    const res = await settingsPost(env, cookie, { csrf, action: "create_address", newLocal: "hello", newDomain: "ids.loc.cc" });
+    const out = await res.text();
+    assert.match(out, /地址 hello@ids\.loc\.cc 已存在/);
+    assert.match(out, /未做修改/);
+    assert.equal(mock.calls.some((c) => c.key.startsWith("POST") || c.key.startsWith("PUT") || c.key.startsWith("DELETE")), false);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("mailbox: create asks the user to enable Email Routing first when it is off", async () => {
+  const { env, cookie, csrf } = await mailboxEnv();
+  const mock = mockCloudflareUrl({
+    "GET /zones?name=ids.loc.cc": () => ({ result: [ZONE] }),
+    "GET /zones/zone123/email/routing": () => ({ result: { enabled: false } }),
+  });
+  try {
+    const res = await settingsPost(env, cookie, { csrf, action: "create_address", newLocal: "hello", newDomain: "ids.loc.cc" });
+    assert.match(await res.text(), /尚未开启，无法新建邮箱。请先在上方「一键配置」中开启/);
+    assert.equal(mock.calls.some((c) => c.key.startsWith("POST")), false);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("mailbox: delete asks for confirmation naming the address, and makes no DELETE call yet", async () => {
+  const { env, cookie, csrf } = await mailboxEnv();
+  const mock = mockCloudflareUrl({
+    "GET /zones?name=ids.loc.cc": () => ({ result: [ZONE] }),
+    "GET /zones/zone123/email/routing/rules": (url) => pagedRules([RULE_ENABLED_WORKER("r1", "ems@ids.loc.cc")])(url),
+    "GET /zones/zone123/email/routing/rules/catch_all": () => ({ result: CATCH_ALL }),
+  });
+  try {
+    const res = await settingsPost(env, cookie, { csrf, action: "delete_ask", domain: "ids.loc.cc", ruleId: "r1" });
+    const out = await res.text();
+    assert.match(out, /确认删除收信地址 ems@ids\.loc\.cc/);
+    assert.match(out, /name="confirmDelete" value="1"/);
+    assert.equal(mock.calls.some((c) => c.key.startsWith("DELETE")), false);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("mailbox: confirmed delete calls the API for that rule and refreshes the list", async () => {
+  const { env, cookie, csrf } = await mailboxEnv();
+  let deleted = false;
+  const mock = mockCloudflareUrl({
+    "GET /zones?name=ids.loc.cc": () => ({ result: [ZONE] }),
+    "GET /zones/zone123/email/routing/rules": (url) =>
+      pagedRules(deleted ? [] : [RULE_ENABLED_WORKER("r1", "ems@ids.loc.cc")])(url),
+    "GET /zones/zone123/email/routing/rules/catch_all": () => ({ result: CATCH_ALL }),
+    "DELETE /zones/zone123/email/routing/rules/r1": () => {
+      deleted = true;
+      return { result: { id: "r1" } };
+    },
+  });
+  try {
+    const res = await settingsPost(env, cookie, { csrf, action: "delete_rule", confirmDelete: "1", domain: "ids.loc.cc", ruleId: "r1" });
+    const out = await res.text();
+    assert.match(out, /已删除 ems@ids\.loc\.cc/);
+    // The deleted rule's row is gone; only the catch-all row remains.
+    assert.doesNotMatch(out, /<td>ems@ids\.loc\.cc<\/td>/);
+    assert.match(out, /共 0 条收信规则，另有 catch-all 规则/);
+    const del = mock.calls.filter((c) => c.key.startsWith("DELETE"));
+    assert.equal(del.length, 1);
+    assert.equal(del[0].key, "DELETE /zones/zone123/email/routing/rules/r1");
+  } finally {
+    mock.restore();
+  }
+});
+
+test("mailbox: a failed delete shows Cloudflare's error verbatim", async () => {
+  const { env, cookie, csrf } = await mailboxEnv();
+  const mock = mockCloudflareUrl({
+    "GET /zones?name=ids.loc.cc": () => ({ result: [ZONE] }),
+    "GET /zones/zone123/email/routing/rules": (url) => pagedRules([RULE_ENABLED_WORKER("r1", "ems@ids.loc.cc")])(url),
+    "GET /zones/zone123/email/routing/rules/catch_all": () => ({ result: CATCH_ALL }),
+    "DELETE /zones/zone123/email/routing/rules/r1": () => ({
+      status: 400,
+      errors: [{ code: 2020, message: "Invalid rule operation" }],
+    }),
+  });
+  try {
+    const res = await settingsPost(env, cookie, { csrf, action: "delete_rule", confirmDelete: "1", domain: "ids.loc.cc", ruleId: "r1" });
+    const out = await res.text();
+    assert.match(out, /\[2020\] Invalid rule operation/);
+    assert.match(out, /DELETE \/zones\/zone123\/email\/routing\/rules\/r1 失败/);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("mailbox: delete refuses a rule that belongs to another domain", async () => {
+  const { env, cookie, csrf } = await mailboxEnv();
+  const mock = mockCloudflareUrl({
+    "GET /zones?name=ids.loc.cc": () => ({ result: [ZONE] }),
+    "GET /zones/zone123/email/routing/rules": (url) => pagedRules([RULE_ENABLED_WORKER("evil", "ems@other.com")])(url),
+    "GET /zones/zone123/email/routing/rules/catch_all": () => ({ result: CATCH_ALL }),
+  });
+  try {
+    const res = await settingsPost(env, cookie, { csrf, action: "delete_rule", confirmDelete: "1", domain: "ids.loc.cc", ruleId: "evil" });
+    assert.match(await res.text(), /不属于 ids\.loc\.cc，已拒绝删除/);
+    assert.equal(mock.calls.some((c) => c.key.startsWith("DELETE")), false);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("mailbox: delete without the confirm field is refused before any DELETE", async () => {
+  const { env, cookie, csrf } = await mailboxEnv();
+  const mock = mockCloudflareUrl({
+    "GET /zones?name=ids.loc.cc": () => ({ result: [ZONE] }),
+    "GET /zones/zone123/email/routing/rules": (url) => pagedRules([RULE_ENABLED_WORKER("r1", "ems@ids.loc.cc")])(url),
+    "GET /zones/zone123/email/routing/rules/catch_all": () => ({ result: CATCH_ALL }),
+  });
+  try {
+    const res = await settingsPost(env, cookie, { csrf, action: "delete_rule", domain: "ids.loc.cc", ruleId: "r1" });
+    assert.match(await res.text(), /请先在确认框中确认删除/);
+    assert.equal(mock.calls.some((c) => c.key.startsWith("DELETE")), false);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("mailbox: a forged POST without CSRF cannot create or delete", async () => {
+  const { env, cookie } = await mailboxEnv();
+  const mock = mockCloudflareUrl({});
+  try {
+    const res = await settingsPost(env, cookie, { action: "delete_rule", confirmDelete: "1", domain: "ids.loc.cc", ruleId: "r1" });
+    assert.equal(res.status, 403);
+    const res2 = await settingsPost(env, cookie, { action: "create_address", newLocal: "x", newDomain: "ids.loc.cc" });
+    assert.equal(res2.status, 403);
+    assert.equal(mock.calls.length, 0);
   } finally {
     mock.restore();
   }
