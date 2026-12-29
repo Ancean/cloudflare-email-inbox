@@ -17,6 +17,11 @@ import PostalMime from "postal-mime";
  *                  (HMAC-signed, 7-day expiry). HTTP Basic Auth with any
  *                  username and this password is still accepted. Set with:
  *                  npx wrangler secret put INBOX_PASSWORD
+ * - CF_API_TOKEN   (secret) Cloudflare API token used by the /settings page to
+ *                  check / configure Email Routing, the routing rule and the
+ *                  Worker custom domain. Never displayed. See README.
+ * - CF_ACCOUNT_ID  (var, optional) account id; discovered from the zone if empty
+ * - CF_ZONE_ID     (var, optional) zone id; looked up by domain if empty
  */
 
 const KEY_PREFIX = "mail:";
@@ -144,15 +149,29 @@ export default {
 
       const showLogout = Boolean(env.INBOX_PASSWORD);
 
+      if (url.pathname === "/settings") {
+        if (request.method === "GET") {
+          return htmlResponse(await renderSettings(env));
+        }
+        if (request.method === "POST") {
+          return await handleSettingsPost(request, env, url);
+        }
+        return htmlResponse(renderNotFound("方法不允许。"), 405);
+      }
+
       if (request.method === "GET" && url.pathname === "/") {
-        return htmlResponse(await renderList(env, url, showLogout));
+        const nonce = newNonce();
+        return htmlResponse(await renderList(env, url, showLogout, nonce), 200, {
+          scriptNonce: nonce,
+        });
       }
 
       if (request.method === "GET" && url.pathname === "/api/emails") {
-        const records = await listRecords(env, url);
+        const { fetchedAt, items } = await getList(env, url);
         return json({
-          count: records.length,
-          emails: records.map(toSummary),
+          count: items.length,
+          fetchedAt,
+          emails: items,
         });
       }
 
@@ -165,6 +184,7 @@ export default {
       if (apiMatch && request.method === "DELETE") {
         const id = safeDecode(apiMatch[1]);
         await env.MAILBOX.delete(KEY_PREFIX + id);
+        await purgeListCache(url);
         return json({ ok: true, deleted: id });
       }
 
@@ -178,6 +198,7 @@ export default {
         // Form-friendly delete from the UI.
         const id = safeDecode(mailMatch[1]);
         await env.MAILBOX.delete(KEY_PREFIX + id);
+        await purgeListCache(url);
         return Response.redirect(new URL("/", url.origin), 303);
       }
 
@@ -209,8 +230,8 @@ async function listKeys(env) {
   return keys;
 }
 
-async function listRecords(env, url) {
-  const q = (url.searchParams.get("q") || "").trim().toLowerCase();
+async function listRecords(env, rawQ) {
+  const q = (rawQ || "").trim().toLowerCase();
   // Keys are prefixed with a millisecond timestamp, so reverse order = newest first.
   const keyNames = (await listKeys(env)).reverse();
   const candidates = keyNames.slice(0, q ? SCAN_LIMIT : LIST_LIMIT);
@@ -239,6 +260,72 @@ async function listRecords(env, url) {
   return filtered.slice(0, LIST_LIMIT);
 }
 
+/* ------------------------------ list cache (15 s) ----------------------------- */
+
+const LIST_CACHE_TTL = 15; // seconds; automatic page refreshes are served from here
+
+function listCache() {
+  return typeof caches !== "undefined" && caches.default ? caches.default : null;
+}
+
+function listCacheKey(url, q) {
+  return new Request(
+    new URL(`/__cache/list?q=${encodeURIComponent(q)}`, url.origin).toString(),
+  );
+}
+
+// Returns { fetchedAt, items } for the query in ?q=. ?force=1 bypasses the cache.
+async function getList(env, url) {
+  const q = (url.searchParams.get("q") || "").trim();
+  const force = url.searchParams.get("force") === "1";
+  const cache = listCache();
+  const key = listCacheKey(url, q);
+
+  if (cache && !force) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) return await hit.json();
+    } catch (err) {
+      console.error("List cache read failed, falling back to KV:", err);
+    }
+  }
+
+  const records = await listRecords(env, q);
+  const payload = {
+    fetchedAt: new Date().toISOString(),
+    items: records.map(toSummary),
+  };
+
+  if (cache) {
+    try {
+      await cache.put(
+        key,
+        new Response(JSON.stringify(payload), {
+          headers: {
+            "Content-Type": "application/json",
+            "Cache-Control": `max-age=${LIST_CACHE_TTL}`,
+          },
+        }),
+      );
+    } catch (err) {
+      console.error("List cache write failed:", err);
+    }
+  }
+  return payload;
+}
+
+// Called after a delete. Only the unfiltered list is purged; filtered (?q=)
+// lists may stay stale for at most LIST_CACHE_TTL seconds.
+async function purgeListCache(url) {
+  const cache = listCache();
+  if (!cache) return;
+  try {
+    await cache.delete(listCacheKey(url, ""));
+  } catch (err) {
+    console.error("List cache purge failed:", err);
+  }
+}
+
 async function getRecord(env, id) {
   if (!id || id.includes("/") || id.includes("\\")) return null;
   return env.MAILBOX.get(KEY_PREFIX + id, "json");
@@ -259,28 +346,25 @@ function toSummary(r) {
 
 /* ----------------------------------- views ---------------------------------- */
 
-async function renderList(env, url, showLogout = false) {
+async function renderList(env, url, showLogout = false, nonce = "") {
   const q = (url.searchParams.get("q") || "").trim();
-  const records = await listRecords(env, url);
+  const { fetchedAt, items: records } = await getList(env, url);
 
   const items = records
     .map((r) => {
       const href = "/mail/" + encodeURIComponent(r.id);
-      const preview = (r.text || "").replace(/\s+/g, " ").trim().slice(0, 240);
       const att =
-        r.attachments?.length > 0
-          ? `<span class="badge">附件 ${r.attachments.length}</span>`
-          : "";
+        r.attachments > 0 ? `<span class="badge">附件 ${r.attachments}</span>` : "";
       return `<article class="card">
         <div class="card-head">
           <a class="subject" href="${escapeAttr(href)}">${escapeHtml(r.subject || "(无主题)")}</a>
           ${att}
         </div>
         <div class="meta">
-          <span>发件人：${escapeHtml(addressText(r.from) || r.envelopeFrom || "-")}</span>
+          <span>发件人：${escapeHtml(r.from || "-")}</span>
           <span>${escapeHtml(formatDate(r.receivedAt))}</span>
         </div>
-        <p class="preview">${escapeHtml(preview)}</p>
+        <p class="preview">${escapeHtml(r.preview)}</p>
         <div class="actions">
           <a href="${escapeAttr(href)}">查看全文</a>
           <form method="post" action="${escapeAttr(href)}" class="inline-form">
@@ -296,16 +380,63 @@ async function renderList(env, url, showLogout = false) {
       <p>配置好 Email Routing 后，发送一封测试邮件到该地址，邮件就会出现在这里。</p>
     </div>`;
 
+  const refreshParams = new URLSearchParams();
+  if (q) refreshParams.set("q", q);
+  refreshParams.set("force", "1");
+  const fetchedMs = Date.parse(fetchedAt) || Date.now();
+
   return page("收件箱", `
     <h1>收件箱 <span class="count">${records.length}</span></h1>
+    <div class="refresh-bar" id="refresh-bar" data-fetched-at="${fetchedMs}">
+      <span class="muted">上次刷新：<time datetime="${escapeAttr(fetchedAt)}" data-local>${escapeHtml(formatDate(fetchedAt))}</time></span>
+      <span class="muted">每 15 秒自动刷新</span>
+      <a class="btn" href="${escapeAttr("/?" + refreshParams.toString())}">刷新</a>
+    </div>
     <form method="get" action="/" class="search">
-      <input type="search" name="q" value="${escapeAttr(q)}" placeholder="搜索主题、发件人或正文…" />
+      <input id="search-q" type="search" name="q" value="${escapeAttr(q)}" placeholder="搜索主题、发件人或正文…" />
       <button type="submit">搜索</button>
       ${q ? `<a href="/">清除搜索</a>` : ""}
     </form>
     ${records.length ? `<section class="list">${items}</section>` : empty}
-  `, { logout: showLogout });
+  `, { logout: showLogout, script: nonce ? LIST_SCRIPT : "", scriptNonce: nonce });
 }
+
+// Client-side behaviour for the list page only. Runs under a per-response nonce.
+const LIST_SCRIPT = `
+(function () {
+  var INTERVAL_MS = 15000;
+  var bar = document.getElementById("refresh-bar");
+  var fetchedAt = Number(bar && bar.getAttribute("data-fetched-at")) || Date.now();
+  var search = document.getElementById("search-q");
+  var committed = search ? search.value : "";
+
+  // Pause while the tab is in the background, or while the search box has
+  // focus or holds text that has not been submitted yet.
+  function shouldPause() {
+    if (document.hidden) return true;
+    if (search && document.activeElement === search) return true;
+    if (search && search.value !== committed) return true;
+    return false;
+  }
+
+  function refresh() {
+    if (shouldPause()) return;
+    var u = new URL(location.href);
+    u.searchParams.delete("force"); // automatic refreshes may use the server cache
+    location.replace(u.toString()); // keeps ?q=... so the search term survives
+  }
+
+  setInterval(refresh, INTERVAL_MS);
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden && Date.now() - fetchedAt >= INTERVAL_MS) refresh();
+  });
+
+  document.querySelectorAll("time[data-local]").forEach(function (el) {
+    var d = new Date(el.getAttribute("datetime"));
+    if (!isNaN(d.getTime())) el.textContent = d.toLocaleString("zh-CN", { hour12: false });
+  });
+})();
+`;
 
 function renderDetail(r, showLogout = false) {
   const attachments = (r.attachments || []).length
@@ -353,9 +484,12 @@ function renderNotFound(message = "页面不存在。") {
   return page("未找到", `<h1>未找到</h1><p>${escapeHtml(message)}</p><p><a href="/">返回收件箱</a></p>`);
 }
 
-function page(title, bodyHtml, { logout = false } = {}) {
+function page(title, bodyHtml, { logout = false, script = "", scriptNonce = "" } = {}) {
   const topbar = logout
-    ? `<div class="topbar"><form method="post" action="/logout"><button type="submit" class="logout">退出登录</button></form></div>`
+    ? `<div class="topbar"><a class="topbar-link" href="/settings">设置</a><form method="post" action="/logout" class="inline-form"><button type="submit" class="logout">退出登录</button></form></div>`
+    : "";
+  const scriptTag = script
+    ? `<script nonce="${escapeAttr(scriptNonce)}">${script}</script>`
     : "";
   return `<!doctype html>
 <html lang="zh-CN">
@@ -409,6 +543,23 @@ function page(title, bodyHtml, { logout = false } = {}) {
   .login-form input { padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 15px; }
   .login-form button { width: 100%; }
   .login-box .warning { margin-top: 16px; }
+  .topbar-link { display: inline-block; padding: 8px 14px; color: #475569; text-decoration: none; font-size: 14px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; }
+  .refresh-bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 0 0 16px; font-size: 13px; }
+  a.btn { display: inline-block; padding: 8px 16px; border-radius: 8px; background: #2563eb; color: #fff; text-decoration: none; font-size: 14px; }
+  .settings-form { display: flex; flex-direction: column; gap: 10px; background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 20px; }
+  .settings-form label { font-size: 14px; color: #475569; }
+  .settings-form input[type="text"], .settings-form input[type="url"] { padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 15px; }
+  .settings-form .actions-row { display: flex; gap: 8px; margin-top: 4px; }
+  .alert-danger { margin-top: 12px; background: #fef2f2; border: 1px solid #fca5a5; border-radius: 12px; padding: 16px 18px; color: #7f1d1d; display: flex; flex-direction: column; gap: 10px; }
+  .alert-danger p { margin: 0; line-height: 1.6; }
+  .check-row { display: flex; gap: 8px; align-items: center; }
+  button.danger-solid { background: #dc2626; align-self: flex-start; }
+  .ok { color: #15803d; font-weight: 600; }
+  .bad { color: #dc2626; font-weight: 600; }
+  .skip { color: #64748b; }
+  .warning ul { margin: 0; padding-left: 20px; }
+  .warning p { margin: 8px 0 0; }
+  .warning code, .muted code, .alert-danger code { background: rgba(0,0,0,0.05); padding: 1px 6px; border-radius: 6px; }
 </style>
 </head>
 <body>
@@ -416,6 +567,7 @@ function page(title, bodyHtml, { logout = false } = {}) {
 ${topbar}
 ${bodyHtml}
 </main>
+${scriptTag}
 </body>
 </html>`;
 }
@@ -464,20 +616,20 @@ function readCookie(request, name) {
   return match ? match[1] : null;
 }
 
-async function signSession(password, expiryMs) {
+async function hmacHex(secret, message) {
   const key = await crypto.subtle.importKey(
     "raw",
-    new TextEncoder().encode(password),
+    new TextEncoder().encode(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
   );
-  const sig = await crypto.subtle.sign(
-    "HMAC",
-    key,
-    new TextEncoder().encode(String(expiryMs)),
-  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
   return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function signSession(password, expiryMs) {
+  return hmacHex(password, String(expiryMs));
 }
 
 async function handleLogin(request, env, url) {
@@ -579,6 +731,510 @@ function unauthorized() {
   });
 }
 
+/* ---------------------------------- settings -------------------------------- */
+
+const CF_API = "https://api.cloudflare.com/client/v4";
+// Must match `name` in wrangler.jsonc: the Worker that routing rules and the
+// custom domain point at.
+const WORKER_NAME = "cloudflare-email-inbox";
+const DEFAULT_SETTINGS = {
+  domain: "ids.loc.cc",
+  localPart: "ems",
+  inboxUrl: "https://ems.ids.loc.cc/",
+};
+const CSRF_MESSAGE = "settings-csrf-v1";
+
+class CloudflareApiError extends Error {}
+
+function newNonce() {
+  return crypto.randomUUID().replace(/-/g, "");
+}
+
+// Stateless CSRF token derived from the password. Cross-site pages can't read
+// it, and it is only rendered into the settings form of an authenticated user.
+async function csrfToken(env) {
+  if (!env.INBOX_PASSWORD) return "";
+  return hmacHex(env.INBOX_PASSWORD, CSRF_MESSAGE);
+}
+
+// Thin wrapper over the Cloudflare REST API. Errors carry Cloudflare's own
+// message text so the settings page can show it. The token is never logged.
+async function cfApi(env, method, path, body) {
+  let res;
+  try {
+    res = await fetch(CF_API + path, {
+      method,
+      headers: {
+        Authorization: `Bearer ${env.CF_API_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch (err) {
+    throw new CloudflareApiError(`${method} ${path} 网络请求失败：${err?.message || err}`);
+  }
+
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+
+  if (!res.ok || !data || data.success === false) {
+    const messages = (data?.errors || []).map(
+      (e) => `${e.code ? `[${e.code}] ` : ""}${e.message}`,
+    );
+    const detail = messages.length
+      ? messages.join("；")
+      : `HTTP ${res.status}${res.statusText ? " " + res.statusText : ""}`;
+    throw new CloudflareApiError(`${method} ${path} 失败：${detail}`);
+  }
+  return data.result;
+}
+
+function errText(err) {
+  if (err instanceof CloudflareApiError) return err.message;
+  console.error("Settings operation failed:", err);
+  return `意外错误：${err?.message || err}`;
+}
+
+function pass(text) {
+  return { ok: true, text };
+}
+function fail(text) {
+  return { ok: false, text };
+}
+function skip(text = "前置步骤未通过，已跳过") {
+  return { ok: null, text };
+}
+
+async function checkRow(label, fn) {
+  try {
+    return { label, ...(await fn()) };
+  } catch (err) {
+    return { label, ok: false, text: errText(err) };
+  }
+}
+
+function parseSettingsForm(form) {
+  const errors = [];
+  const domain = String(form.get("domain") ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.$/, "");
+  const localPart = String(form.get("localPart") ?? "").trim().toLowerCase();
+  const inboxUrl = String(form.get("inboxUrl") ?? "").trim();
+
+  if (!/^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(domain)) {
+    errors.push("域名格式不正确，例如 ids.loc.cc。");
+  }
+  if (!/^[a-z0-9][a-z0-9._+-]{0,63}$/.test(localPart)) {
+    errors.push("收信地址的本地部分只能包含字母、数字和 . _ + -，例如 ems。");
+  }
+
+  let host = "";
+  let parsed = null;
+  try {
+    parsed = new URL(inboxUrl);
+  } catch {
+    parsed = null;
+  }
+  const urlOk =
+    parsed &&
+    parsed.protocol === "https:" &&
+    !parsed.port &&
+    !parsed.username &&
+    !parsed.password &&
+    (parsed.pathname === "/" || parsed.pathname === "") &&
+    !parsed.search &&
+    !parsed.hash;
+  if (!urlOk) {
+    errors.push("收件箱访问地址必须是 https:// 开头、不带端口和路径的网址，例如 https://ems.ids.loc.cc/");
+  } else {
+    host = parsed.hostname.toLowerCase();
+    if (!domain || !host.endsWith("." + domain)) {
+      errors.push(`收件箱访问地址必须是 ${domain || "该域名"} 的子域名，例如 ems.${domain || "ids.loc.cc"}。`);
+    }
+  }
+
+  const values = { domain, localPart, inboxUrl };
+  const cfg =
+    errors.length === 0
+      ? {
+          domain,
+          localPart,
+          address: `${localPart}@${domain}`,
+          host,
+          inboxUrl: `https://${host}/`,
+        }
+      : null;
+  return { values, cfg, errors };
+}
+
+// Accepts the zone apex only. CF_ZONE_ID (if set) must be the same zone.
+async function resolveZone(env, domain) {
+  if (env.CF_ZONE_ID) {
+    const zone = await cfApi(env, "GET", `/zones/${encodeURIComponent(env.CF_ZONE_ID)}`);
+    if (zone.name !== domain) {
+      throw new CloudflareApiError(
+        `CF_ZONE_ID 对应的 zone 是 ${zone.name}，与设置的域名 ${domain} 不一致。`,
+      );
+    }
+    return zone;
+  }
+  const zones = await cfApi(env, "GET", `/zones?name=${encodeURIComponent(domain)}`);
+  if (!zones.length) {
+    throw new CloudflareApiError(
+      `未找到域名 ${domain} 对应的 zone。请确认该域名已添加到这个 Cloudflare 账户，且 token 具有 Zone · Zone 读取权限。`,
+    );
+  }
+  return zones[0];
+}
+
+async function resolveContext(env, cfg) {
+  const zone = await resolveZone(env, cfg.domain);
+  return {
+    zoneId: zone.id,
+    zoneName: zone.name,
+    accountId: env.CF_ACCOUNT_ID || zone.account?.id || null,
+  };
+}
+
+function ruleMatchesAddress(rule, address) {
+  return (rule.matchers || []).some(
+    (m) =>
+      m.type === "literal" &&
+      m.field === "to" &&
+      String(m.value || "").toLowerCase() === address,
+  );
+}
+
+function ruleRunsWorker(rule) {
+  return (rule.actions || []).some(
+    (a) => a.type === "worker" && (a.value || []).includes(WORKER_NAME),
+  );
+}
+
+function describeActions(rule) {
+  const parts = (rule.actions || []).map(
+    (a) => `${a.type}${a.value?.length ? `(${a.value.join(", ")})` : ""}`,
+  );
+  return parts.length ? parts.join(", ") : "无动作";
+}
+
+// Read-only check. Each row is independent, so one failing API call doesn't
+// hide the others; every failure shows Cloudflare's message.
+async function checkStatus(env, cfg) {
+  let ctx = null;
+  const rows = [];
+
+  rows.push(
+    await checkRow("域名 zone", async () => {
+      ctx = await resolveContext(env, cfg);
+      return pass(`已找到 zone ${ctx.zoneName}（ID：${ctx.zoneId}）`);
+    }),
+  );
+
+  rows.push(
+    await checkRow("Email Routing", async () => {
+      if (!ctx) return skip();
+      const routing = await cfApi(env, "GET", `/zones/${ctx.zoneId}/email/routing`);
+      return routing.enabled
+        ? pass("已开启")
+        : fail("未开启（一键配置会开启，并修改该域名的 MX 记录）");
+    }),
+  );
+
+  rows.push(
+    await checkRow("收信路由规则", async () => {
+      if (!ctx) return skip();
+      const rules = await cfApi(env, "GET", `/zones/${ctx.zoneId}/email/routing/rules`);
+      const rule = rules.find((r) => ruleMatchesAddress(r, cfg.address));
+      if (!rule) {
+        return fail(`没有收信地址 ${cfg.address} 的路由规则（当前共 ${rules.length} 条规则）`);
+      }
+      const name = rule.name || rule.id;
+      if (rule.enabled && ruleRunsWorker(rule)) {
+        return pass(`规则「${name}」已启用，发送到 Worker ${WORKER_NAME}`);
+      }
+      return fail(
+        `规则「${name}」${rule.enabled ? "" : "已停用，"}动作为 ${describeActions(rule)}，不是发送到 Worker ${WORKER_NAME}`,
+      );
+    }),
+  );
+
+  rows.push(
+    await checkRow("Worker 自定义域名", async () => {
+      if (!ctx) return skip();
+      if (!ctx.accountId) return fail("无法确定 Account ID，请设置 CF_ACCOUNT_ID 变量");
+      const domains = await cfApi(env, "GET", `/accounts/${ctx.accountId}/workers/domains`);
+      const hit = domains.find((d) => d.hostname === cfg.host);
+      if (!hit) return fail(`${cfg.host} 尚未绑定到任何 Worker`);
+      if (hit.service === WORKER_NAME) {
+        return pass(`${cfg.host} 已绑定到 Worker ${WORKER_NAME}`);
+      }
+      return fail(`${cfg.host} 绑定到了其他 Worker：${hit.service}`);
+    }),
+  );
+
+  return rows;
+}
+
+// Mutating setup. Runs steps in order and stops at the first failure, so a
+// failed step never leaves later steps half-applied. It never overwrites an
+// existing routing rule that points somewhere else.
+async function applySetup(env, cfg) {
+  const log = [];
+  const record = (label, state, text) => log.push({ label, state, text });
+  const failed = () => ({ log, failed: true });
+
+  let ctx;
+  try {
+    ctx = await resolveContext(env, cfg);
+    record("确认 zone", "done", `${ctx.zoneName}（ID：${ctx.zoneId}）`);
+  } catch (err) {
+    record("确认 zone", "failed", errText(err));
+    return failed();
+  }
+
+  try {
+    const routing = await cfApi(env, "GET", `/zones/${ctx.zoneId}/email/routing`);
+    if (routing.enabled) {
+      record("开启 Email Routing", "skipped", "已经开启");
+    } else {
+      // The enable endpoint is deprecated; this one adds and locks MX/SPF.
+      await cfApi(env, "POST", `/zones/${ctx.zoneId}/email/routing/dns`, {
+        name: cfg.domain,
+      });
+      record("开启 Email Routing", "done", "已添加并锁定 MX / SPF 记录");
+    }
+  } catch (err) {
+    record("开启 Email Routing", "failed", errText(err));
+    return failed();
+  }
+
+  try {
+    const rules = await cfApi(env, "GET", `/zones/${ctx.zoneId}/email/routing/rules`);
+    const rule = rules.find((r) => ruleMatchesAddress(r, cfg.address));
+    if (rule && rule.enabled && ruleRunsWorker(rule)) {
+      record("创建收信路由规则", "skipped", `规则「${rule.name || rule.id}」已存在`);
+    } else if (rule) {
+      record(
+        "创建收信路由规则",
+        "failed",
+        `已有规则「${rule.name || rule.id}」（${rule.enabled ? "启用" : "停用"}，动作 ${describeActions(rule)}）。为避免覆盖，未做修改，请到 Cloudflare 控制台确认后处理。`,
+      );
+      return failed();
+    } else {
+      await cfApi(env, "POST", `/zones/${ctx.zoneId}/email/routing/rules`, {
+        name: `Send ${cfg.address} to ${WORKER_NAME}`,
+        enabled: true,
+        matchers: [{ type: "literal", field: "to", value: cfg.address }],
+        actions: [{ type: "worker", value: [WORKER_NAME] }],
+      });
+      record("创建收信路由规则", "done", `${cfg.address} → Worker ${WORKER_NAME}`);
+    }
+  } catch (err) {
+    record("创建收信路由规则", "failed", errText(err));
+    return failed();
+  }
+
+  try {
+    if (!ctx.accountId) throw new CloudflareApiError("无法确定 Account ID，请设置 CF_ACCOUNT_ID 变量");
+    // PUT is idempotent: it creates the binding or updates it in place.
+    await cfApi(env, "PUT", `/accounts/${ctx.accountId}/workers/domains`, {
+      hostname: cfg.host,
+      service: WORKER_NAME,
+      zone_id: ctx.zoneId,
+      zone_name: ctx.zoneName,
+      enabled: true,
+      previews_enabled: false,
+    });
+    record("绑定 Worker 自定义域名", "done", `${cfg.host} → Worker ${WORKER_NAME}`);
+  } catch (err) {
+    record("绑定 Worker 自定义域名", "failed", errText(err));
+    return failed();
+  }
+
+  return { log, failed: false };
+}
+
+async function handleSettingsPost(request, env, url) {
+  if (!env.INBOX_PASSWORD) {
+    return htmlResponse(await renderSettings(env), 403);
+  }
+
+  // CSRF check 1: a cross-site form post carries a foreign Origin header.
+  const origin = request.headers.get("origin");
+  if (origin && origin !== url.origin) {
+    return htmlResponse(renderNotFound("请求来源与当前站点不一致，已拒绝（CSRF 防护）。"), 403);
+  }
+
+  let form;
+  try {
+    form = await request.formData();
+  } catch {
+    return htmlResponse(renderNotFound("表单解析失败。"), 400);
+  }
+
+  // CSRF check 2: the form must carry the token rendered into the page.
+  const expected = await csrfToken(env);
+  if (!safeEqual(String(form.get("csrf") ?? ""), expected)) {
+    return htmlResponse(
+      renderNotFound("表单已失效或缺少 CSRF 令牌，请刷新设置页后重试。"),
+      403,
+    );
+  }
+
+  const action = String(form.get("action") ?? "check");
+  const { values, cfg, errors } = parseSettingsForm(form);
+  if (errors.length) {
+    return htmlResponse(await renderSettings(env, { values, errors }), 400);
+  }
+
+  if (!env.CF_API_TOKEN) {
+    return htmlResponse(
+      await renderSettings(env, {
+        values,
+        outcome: {
+          error: "未配置 CF_API_TOKEN，无法调用 Cloudflare API。请按页面提示创建 token 并设置 secret。",
+        },
+      }),
+      400,
+    );
+  }
+
+  if (action === "apply") {
+    if (form.get("confirm") !== "1") {
+      return htmlResponse(
+        await renderSettings(env, {
+          values,
+          errors: ["执行一键配置前请勾选确认：该操作会修改域名的 MX 记录。"],
+        }),
+        400,
+      );
+    }
+    const applied = await applySetup(env, cfg);
+    const status = await checkStatus(env, cfg);
+    return htmlResponse(
+      await renderSettings(env, {
+        values,
+        outcome: { type: "apply", log: applied.log, status },
+      }),
+    );
+  }
+
+  const status = await checkStatus(env, cfg);
+  return htmlResponse(
+    await renderSettings(env, { values, outcome: { type: "check", status } }),
+  );
+}
+
+function renderStatusTable(rows) {
+  const body = rows
+    .map((r) => {
+      const cls = r.ok === true ? "ok" : r.ok === false ? "bad" : "skip";
+      const label = r.ok === true ? "✓ 正常" : r.ok === false ? "✗ 异常" : "— 跳过";
+      return `<tr><td>${escapeHtml(r.label)}</td><td class="${cls}">${label}</td><td>${escapeHtml(r.text)}</td></tr>`;
+    })
+    .join("");
+  return `<table class="meta-table">${body}</table>`;
+}
+
+function renderLogTable(log) {
+  const names = { done: "完成", skipped: "已跳过", failed: "失败" };
+  const body = log
+    .map((s) => {
+      const cls = s.state === "failed" ? "bad" : s.state === "skipped" ? "skip" : "ok";
+      return `<tr><td>${escapeHtml(s.label)}</td><td class="${cls}">${names[s.state]}</td><td>${escapeHtml(s.text)}</td></tr>`;
+    })
+    .join("");
+  return `<table class="meta-table">${body}</table>`;
+}
+
+function renderOutcome(outcome) {
+  if (!outcome) return "";
+  if (outcome.error) {
+    return `<div class="warning" role="alert">${escapeHtml(outcome.error)}</div>`;
+  }
+  let html = "";
+  if (outcome.type === "apply") {
+    html += `<h2>配置执行结果</h2>${renderLogTable(outcome.log)}`;
+  }
+  html += `<h2>当前状态</h2>${renderStatusTable(outcome.status)}`;
+  return html;
+}
+
+async function renderSettings(env, { values = DEFAULT_SETTINGS, errors = [], outcome = null } = {}) {
+  const disabled = !env.INBOX_PASSWORD;
+  const csrf = await csrfToken(env);
+
+  const disabledHtml = disabled
+    ? `<div class="warning" role="alert">
+        <strong>设置页已禁用：请先设置 INBOX_PASSWORD。</strong>
+        <p>设置页可以修改域名的 DNS 与邮件路由，因此只有设置了密码（并登录后）才会开放。执行 <code>npx wrangler secret put INBOX_PASSWORD</code>。</p>
+      </div>`
+    : "";
+
+  const tokenHtml = env.CF_API_TOKEN
+    ? ""
+    : `<div class="warning" role="alert">
+        <strong>未配置 CF_API_TOKEN，暂时无法检查或配置。</strong>
+        <p>1. 在 Cloudflare 控制台创建 API Token（My Profile → API Tokens → Create Token，可用自定义 token）。</p>
+        <p>2. 授予以下权限，范围选择该域名所在的 Account / Zone：</p>
+        <ul>
+          <li>Zone · Zone · Read（读取 zone）</li>
+          <li>Zone · Zone Settings · Edit（开启 Email Routing）</li>
+          <li>Zone · DNS · Edit（写入 MX / SPF 记录）</li>
+          <li>Zone · Email Routing Rules · Edit（创建收信路由规则）</li>
+          <li>Account · Workers Scripts · Edit（绑定 Worker 自定义域名）</li>
+        </ul>
+        <p>3. 在项目目录执行 <code>npx wrangler secret put CF_API_TOKEN</code> 并粘贴 token。token 只存在 Worker 的 secret 中，页面不会显示。</p>
+        <p>可选变量 <code>CF_ACCOUNT_ID</code>、<code>CF_ZONE_ID</code> 在 wrangler.jsonc 的 vars 中设置（非机密，留空则自动查找）。</p>
+      </div>`;
+
+  const errorHtml = errors.length
+    ? `<div class="warning" role="alert"><ul>${errors
+        .map((e) => `<li>${escapeHtml(e)}</li>`)
+        .join("")}</ul></div>`
+    : "";
+
+  const formHtml = disabled
+    ? ""
+    : `<form method="post" action="/settings" class="settings-form">
+        <input type="hidden" name="csrf" value="${escapeAttr(csrf)}" />
+        <label for="domain">域名（Cloudflare zone）</label>
+        <input id="domain" name="domain" type="text" value="${escapeAttr(values.domain)}" required />
+        <label for="localPart">收信地址的本地部分（@ 前面的部分）</label>
+        <input id="localPart" name="localPart" type="text" value="${escapeAttr(values.localPart)}" required />
+        <label for="inboxUrl">收件箱访问地址（会绑定为 Worker 自定义域名）</label>
+        <input id="inboxUrl" name="inboxUrl" type="url" value="${escapeAttr(values.inboxUrl)}" required />
+        <div class="actions-row">
+          <button type="submit" name="action" value="check">检查状态</button>
+        </div>
+        <div class="alert-danger">
+          <strong>⚠ 一键配置会修改域名的 DNS（MX 记录）</strong>
+          <p>开启 Email Routing 时，Cloudflare 会添加并锁定该域名的 MX 与 SPF 记录。如果这个域名原本在用其他邮箱服务（如 Google Workspace、企业邮箱），现有邮件的收发可能中断。</p>
+          <label class="check-row"><input type="checkbox" name="confirm" value="1" /> 我已知晓，并确认修改 ${escapeHtml(values.domain)} 的 MX 记录</label>
+          <button type="submit" name="action" value="apply" class="danger-solid">一键配置</button>
+        </div>
+      </form>`;
+
+  return page(
+    "域名邮箱设置",
+    `<h1>域名邮箱设置</h1>
+    <p class="muted">通过 Cloudflare API 检查并配置收信域名。凭据只从 Worker 的 secret / 变量读取，页面不会显示 API Token。</p>
+    ${disabledHtml}
+    ${tokenHtml}
+    ${errorHtml}
+    ${formHtml}
+    ${renderOutcome(outcome)}`,
+    { logout: !disabled },
+  );
+}
+
+
 /* ---------------------------------- helpers --------------------------------- */
 
 function json(data, status = 200) {
@@ -591,7 +1247,16 @@ function json(data, status = 200) {
   });
 }
 
-function htmlResponse(html, status = 200) {
+function htmlResponse(html, status = 200, { scriptNonce = "" } = {}) {
+  const directives = [
+    "default-src 'none'",
+    "style-src 'unsafe-inline'",
+    "form-action 'self'",
+    "base-uri 'none'",
+  ];
+  // Scripts are blocked everywhere except the list page, which carries a
+  // per-response nonce. Mail content is always HTML-escaped, so it can't inject.
+  if (scriptNonce) directives.splice(1, 0, `script-src 'nonce-${scriptNonce}'`);
   return new Response(html, {
     status,
     headers: {
@@ -599,8 +1264,7 @@ function htmlResponse(html, status = 200) {
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
-      // Inline CSS only, no scripts: rendered mail text can never execute.
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'",
+      "Content-Security-Policy": directives.join("; "),
     },
   });
 }

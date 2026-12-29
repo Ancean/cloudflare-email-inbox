@@ -5,7 +5,8 @@
 功能：
 
 - 接收邮件：`email()` 处理器解析发件人、主题、正文、邮件头、附件信息
-- 网页收件箱：列表、全文查看、关键词搜索、删除
+- 网页收件箱：列表、全文查看、关键词搜索、删除；列表 15 秒自动刷新，并可手动刷新
+- 域名邮箱设置页（`/settings`）：登录后可通过 Cloudflare API 检查并配置收信域名（Email Routing、收信路由规则、Worker 自定义域名）
 - JSON API：给程序化调用留了口子
 - 可选密码保护：设置 `INBOX_PASSWORD` 后打开网页先跳 `/login` 登录页，登录状态用 HttpOnly Cookie 保持，并可退出登录
 - 可选转发：同时把邮件转发一份到你已验证的邮箱
@@ -44,6 +45,62 @@ npx wrangler secret put INBOX_PASSWORD
 - **登录成功**：写入名为 `inbox_session` 的 Cookie，值为 `过期时间.HMAC签名`，不含明文密码；Cookie 带 `HttpOnly`、`SameSite=Lax`，HTTPS 下自动加 `Secure`。
 - **退出登录**：页面右上角按钮或访问 `/logout`，清除 Cookie 并跳回登录页。注意这是无服务端会话存储的方案，被清除的 Cookie 在到期前本身仍有效；如需让所有会话立即失效，改一次 `INBOX_PASSWORD` 再重新部署。
 - **HTTP Basic Auth 仍然兼容**：任何用户名 + 该密码即可通过（如 `admin` + 密码），方便脚本或旧客户端调用 `/api/*`。
+- **设置页需要密码**：`/settings` 只在设置了 `INBOX_PASSWORD` 并登录后开放。未设置密码时设置页被禁用，因为它能修改域名的 DNS。
+
+### 2.5（可选）配置域名邮箱（设置页）
+
+设置页 `/settings` 可以在浏览器里检查并配置收信域名，不必手动去控制台逐项设置。默认值为：
+
+| 项目 | 默认值 |
+| ---- | ---- |
+| 域名 | `ids.loc.cc` |
+| 收信地址本地部分 | `ems`（收信地址即 `ems@ids.loc.cc`，本地部分可在页面修改） |
+| 收件箱访问地址 | `https://ems.ids.loc.cc/`（会绑定为本 Worker 的自定义域名） |
+
+页面上有两个按钮：
+
+- **检查状态**（只读）：查找域名 zone；查看 Email Routing 是否开启；查看收信地址是否已有路由规则、规则是否发送到本 Worker；查看收件箱域名是否已绑定到本 Worker。每一项都会显示结果，失败时显示 Cloudflare 返回的错误信息。
+- **一键配置**：按顺序执行：
+  1. 开启该域名的 Email Routing（会添加并锁定 MX、SPF 记录）；
+  2. 创建 Custom address 规则：收信地址 `ems@ids.loc.cc` → Send to a Worker → 本 Worker；
+  3. 把 `ems.ids.loc.cc` 绑定为本 Worker 的自定义域名。
+
+  任一步失败就停止，并显示 Cloudflare 的错误信息。已经存在的规则如果指向其他目标，**不会被覆盖**，页面会提示你去控制台处理。
+
+> ⚠️ **一键配置会修改域名的 MX 记录。** 如果该域名原本在用其他邮箱服务（Google Workspace、企业邮箱等），开启 Email Routing 后这些邮件的收发可能中断。页面要求勾选确认后才会执行。如需撤销，可在 Cloudflare 控制台的 **Email → Email Routing** 中关闭。
+
+#### 2.5.1 创建 API Token
+
+1. 登录 Cloudflare 控制台，进入 **My Profile → API Tokens → Create Token**，选择 **Create Custom Token**。
+2. 添加以下权限（控制台中的分类名称可能略有不同，以实际显示为准）：
+
+   | 范围 | 权限 | 用途 |
+   | ---- | ---- | ---- |
+   | Zone | Zone · Read | 按域名查找 zone |
+   | Zone | Zone Settings · Edit | 开启 Email Routing |
+   | Zone | DNS · Edit | 写入 MX / SPF 记录 |
+   | Zone | Email Routing Rules · Edit | 创建收信路由规则 |
+   | Account | Workers Scripts · Edit | 绑定 Worker 自定义域名 |
+
+3. **Zone Resources** 选择该域名（如 `ids.loc.cc` 所在的 zone）；**Account Resources** 选择你的账户。
+4. 创建后复制 token（只显示一次）。
+
+#### 2.5.2 设置 secret 与变量
+
+```bash
+npx wrangler secret put CF_API_TOKEN      # 粘贴上一步的 token
+```
+
+`CF_ACCOUNT_ID` 和 `CF_ZONE_ID` 是非机密变量，已在 `wrangler.jsonc` 的 `vars` 中声明且默认留空：
+
+- `CF_ZONE_ID`：留空时按域名自动查找。若填写，必须是该域名的 zone ID，否则设置页会拒绝。
+- `CF_ACCOUNT_ID`：留空时从 zone 信息中读取。
+
+修改变量后执行 `npm run deploy` 生效。
+
+**安全说明**：token 只从 Worker 的 secret 读取，设置页和日志中都不会显示。Worker 名称在代码中固定为 `cloudflare-email-inbox`，必须与 `wrangler.jsonc` 中的 `name` 一致。
+
+**限制**：设置页只支持 zone 本身（如 `ids.loc.cc` 必须是 Cloudflare 中的一个 zone）。路由规则只检查第一页的结果；如果账户规则很多，请到控制台确认。
 
 ### 3. 部署 Worker
 
@@ -79,7 +136,7 @@ npm run deploy
 
 ```bash
 npm run dev        # 启动本地 Worker（KV 使用本地模拟）
-npm test           # 运行单元测试（收信解析 / 页面渲染 / XSS 转义 / 登录）
+npm test           # 运行单元测试（收信解析 / 页面渲染 / XSS 转义 / 登录 / 列表缓存 / 设置页与 Cloudflare API mock）
 ```
 
 > 说明：`wrangler.jsonc` 中的 `compatibility_date` 设为 2026-12-01，需要较新的 Wrangler（≥4.177）支持；若你的 Wrangler 报 "newest date supported" 错误，说明版本太旧，运行 `npm install` 用项目锁定的版本（需 Node ≥22），或把日期改低到报错信息里提示的上限。
@@ -110,9 +167,11 @@ Hello from local test.'
 | GET | `/` | 收件箱网页（支持 `?q=关键词` 搜索） |
 | GET | `/mail/<id>` | 查看邮件全文 |
 | POST | `/mail/<id>` | 删除邮件（页面表单用） |
-| GET | `/api/emails` | JSON 列表（字段：id、from、to、subject、preview…） |
+| GET | `/api/emails` | JSON 列表（字段：id、from、to、subject、preview…；`fetchedAt` 为缓存生成时间） |
 | GET | `/api/emails/<id>` | JSON 全文（含 text / html / headers / attachments 信息） |
 | DELETE | `/api/emails/<id>` | 删除邮件 |
+| GET | `/settings` | 域名邮箱设置页（需登录；未设置 `INBOX_PASSWORD` 时禁用） |
+| POST | `/settings` | 检查状态（`action=check`）或一键配置（`action=apply`，需 `confirm=1`）；需表单 CSRF 令牌 |
 | GET | `/login` | 登录页（未登录时跳转目标，支持 `?next=`、`?error=1`） |
 | POST | `/login` | 提交密码，成功后写入会话 Cookie 并跳转 |
 | GET/POST | `/logout` | 清除会话 Cookie 并跳转登录页 |
@@ -136,6 +195,7 @@ cloudflare-email-inbox/
 这个版本主打简单，面向个人小流量使用：
 
 - **存储用 KV**：KV 是最终一致性的，列表按时间戳排序只能取最新部分记录（扫描上限 1000 条），且刚收到的邮件可能有几秒延迟才出现在列表里。邮件量大了请换成 D1 或 Durable Object SQLite。
+- **列表缓存 15 秒**：列表页与 `/api/emails` 的列表结果用 Cache API 缓存 15 秒，自动刷新命中缓存、不消耗 KV 读取次数。因此新邮件可能要等最多 15 秒才出现，手动点「刷新」（`?force=1`）可立即看到。删除邮件会立即清除未过滤列表的缓存，带 `?q=` 的搜索结果最多滞后 15 秒。
 - **附件只存信息不存内容**：列表里能看到附件名、类型和大小，但不能下载。需要下载时，把附件存入 R2 并在记录里存 key，是自然的升级路径。
 - **正文只显示纯文本**：HTML 正文会被转成纯文本显示，避免邮件里的脚本和钓鱼内容在你的收件箱里执行；完整 HTML 留在 API 的 `html` 字段里。
 - **单封邮件上限 25 MiB**：这是 Cloudflare 入站邮件的限制。
@@ -143,5 +203,7 @@ cloudflare-email-inbox/
 ## 安全提醒
 
 - 收件箱网页默认**不要**裸露公网：要么设 `INBOX_PASSWORD`（启用 `/login` 登录页 + HttpOnly 会话 Cookie），要么用 Cloudflare Access 保护。
+- 设置页的 `POST` 操作同时校验：登录会话、`Origin` 头必须与当前站点一致、表单中的 CSRF 令牌（由 `INBOX_PASSWORD` 派生）。
+- `CF_API_TOKEN` 只放在 secret 中，权限按上表最小化配置；不再需要时可在控制台吊销。
 - 页面对所有邮件内容做了 HTML 转义并设置了严格 CSP，邮件里的脚本不会执行。
 - 不要把收件地址公开撒到论坛等地方，这个邮箱没有垃圾邮件过滤，公开后很快会被刷爆（KV 里很快堆满广告）。
