@@ -840,6 +840,46 @@ test("settings: invalid inputs are rejected before any API call", async () => {
   }
 });
 
+test("settings: same-origin POST is accepted behind a proxy where request.url differs from the browser URL", async () => {
+  const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret", CF_API_TOKEN: "cf_test_token_xyz" };
+  const cookie = await loginCookieFor(env);
+  const { html } = await getSettings(env, cookie);
+  const mock = mockCloudflare({ "GET /zones?name=ids.loc.cc": () => ({ status: 403, errors: [{ code: 10000, message: "Authentication error" }] }) });
+  try {
+    // Worker sees http://localhost, the browser is on https://ems.ids.loc.cc.
+    const res = await settingsPost(
+      env,
+      cookie,
+      { csrf: csrfFrom(html), action: "check", domain: "ids.loc.cc", localPart: "ems", inboxUrl: "https://ems.ids.loc.cc/" },
+      { Origin: "https://ems.ids.loc.cc", Host: "ems.ids.loc.cc", "X-Forwarded-Proto": "https" },
+    );
+    assert.notEqual(res.status, 403);
+    assert.ok(mock.calls.length >= 1, "request reached the Cloudflare step");
+  } finally {
+    mock.restore();
+  }
+});
+
+test("settings: a foreign or null Origin is still rejected even with a valid token", async () => {
+  const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret", CF_API_TOKEN: "cf_test_token_xyz" };
+  const cookie = await loginCookieFor(env);
+  const { html } = await getSettings(env, cookie);
+  const csrf = csrfFrom(html);
+  const base = { csrf, action: "create_address", newLocal: "x", newDomain: "ids.loc.cc" };
+  const mock = mockCloudflare({});
+  try {
+    const hdrs = { Host: "ems.ids.loc.cc", "X-Forwarded-Proto": "https" };
+    const evil = await settingsPost(env, cookie, base, { ...hdrs, Origin: "https://evil.example" });
+    assert.equal(evil.status, 403);
+    const nul = await settingsPost(env, cookie, base, { ...hdrs, Origin: "null" });
+    assert.equal(nul.status, 403);
+    assert.match(await nul.text(), /<h1>请求被拒绝<\/h1>/);
+    assert.equal(mock.calls.length, 0);
+  } finally {
+    mock.restore();
+  }
+});
+
 test("settings: CF_ZONE_ID that points at another zone is refused", async () => {
   const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret", CF_API_TOKEN: "cf_test_token_xyz", CF_ZONE_ID: "zone999" };
   const cookie = await loginCookieFor(env);
