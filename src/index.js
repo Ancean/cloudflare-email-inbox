@@ -534,7 +534,27 @@ function renderDetail(r, showLogout = false) {
 }
 
 function renderNotFound(message = "页面不存在。") {
-  return page("未找到", `<h1>未找到</h1><p>${escapeHtml(message)}</p><p><a href="/">返回收件箱</a></p>`);
+  return renderErrorPage("未找到", message);
+}
+
+function renderErrorPage(title, message) {
+  return page(title, `<h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p><p><a href="/">返回收件箱</a></p>`);
+}
+
+// Browsers always send Origin on a POST. It is the scheme://host the user sees.
+// Behind a proxy request.url can differ from that (other scheme or host), so
+// the Host / X-Forwarded-* headers are also accepted. An attacker's page cannot
+// make the browser send one of these as Origin.
+function isSameOriginPost(request, url) {
+  const origin = request.headers.get("origin");
+  if (origin === null) return true; // no Origin: not a cross-site browser form post
+  const allowed = new Set([url.origin]);
+  const host = request.headers.get("x-forwarded-host") || request.headers.get("host");
+  if (host) {
+    const proto = (request.headers.get("x-forwarded-proto") || url.protocol.slice(0, -1)).split(",")[0].trim();
+    allowed.add(`${proto}://${host.split(",")[0].trim()}`);
+  }
+  return allowed.has(origin);
 }
 
 function page(title, bodyHtml, { logout = false, script = "", scriptNonce = "" } = {}) {
@@ -1445,23 +1465,25 @@ async function handleSettingsPost(request, env, url) {
   }
 
   // CSRF check 1: a cross-site form post carries a foreign Origin header.
-  const origin = request.headers.get("origin");
-  if (origin && origin !== url.origin) {
-    return htmlResponse(renderNotFound("请求来源与当前站点不一致，已拒绝（CSRF 防护）。"), 403);
+  if (!isSameOriginPost(request, url)) {
+    return htmlResponse(
+      renderErrorPage("请求被拒绝", `请求来源（${request.headers.get("origin")}）与当前站点不一致，已拒绝（CSRF 防护）。`),
+      403,
+    );
   }
 
   let form;
   try {
     form = await request.formData();
   } catch {
-    return htmlResponse(renderNotFound("表单解析失败。"), 400);
+    return htmlResponse(renderErrorPage("请求无效", "表单解析失败。"), 400);
   }
 
   // CSRF check 2: the form must carry the token rendered into the page.
   const expected = await csrfToken(env);
   if (!safeEqual(String(form.get("csrf") ?? ""), expected)) {
     return htmlResponse(
-      renderNotFound("表单已失效或缺少 CSRF 令牌，请刷新设置页后重试。"),
+      renderErrorPage("请求被拒绝", "表单已失效或缺少 CSRF 令牌，请刷新设置页后重试。"),
       403,
     );
   }
