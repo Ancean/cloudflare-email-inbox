@@ -1,0 +1,31 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cloudflare-email-inbox",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "observability": {
+    "enabled": true
+  },
+
+  // 1) 先运行 `npx wrangler kv namespace create MAILBOX`
+  // 2) 把下面两个 REPLACE_WITH_... 换成命令输出的真实 id（32 位十六进制字符串）
+  "kv_namespaces": [
+    {
+      "binding": "MAILBOX",
+      "id": "REPLACE_WITH_KV_ID",
+      "preview_id": "REPLACE_WITH_PREVIEW_KV_ID"
+    }
+  ],
+
+  // 可选：收到邮件后同时转发一份到这个已验证的邮箱。留空则不转发。
+  // 注意：目标地址必须是 Cloudflare 账户里已验证的收件地址。
+  "vars": {
+    "FORWARD_TO": ""
+  }
+
+  // 可选：把网页收件箱绑定到你自己的子域名（注释掉了，部署前按需启用）
+  // ,
+  // "routes": [
+  //   { "pattern": "inbox.example.com", "custom_domain": true }
+  // ]
+}
