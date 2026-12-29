@@ -6,6 +6,8 @@ import worker from "../src/index.js";
 class MockKV {
   constructor() {
     this.store = new Map();
+    this.listCalls = 0; // counts KV list() scans, to prove cache hits
+    this.deleteCalls = 0;
   }
   async put(key, value) {
     this.store.set(key, String(value));
@@ -16,9 +18,11 @@ class MockKV {
     return type === "json" ? JSON.parse(value) : value;
   }
   async delete(key) {
+    this.deleteCalls++;
     this.store.delete(key);
   }
   async list({ prefix = "", limit = 1000 } = {}) {
+    this.listCalls++;
     const names = [...this.store.keys()]
       .filter((k) => k.startsWith(prefix))
       .sort()
@@ -261,4 +265,694 @@ test("HTTP Basic Auth still works when INBOX_PASSWORD is set", async () => {
     env,
   );
   assert.equal(api.status, 200);
+});
+
+/* ------------------------------- test helpers ------------------------------- */
+
+async function seedEmail(env, subject, body) {
+  const raw = [
+    "From: Alice <alice@example.com>",
+    "To: hello@example.com",
+    `Subject: ${subject}`,
+    `Message-ID: <${subject}@example.com>`,
+    "Content-Type: text/plain; charset=utf-8",
+    "",
+    body,
+  ].join("\r\n");
+  await worker.email(fakeMessage(raw, { subject }), env, { waitUntil() {} });
+}
+
+// In-memory stand-in for caches.default (the Workers Cache API).
+function installCacheMock() {
+  const store = new Map();
+  const cache = {
+    async match(req) {
+      const hit = store.get(req.url);
+      return hit === undefined
+        ? undefined
+        : new Response(hit, { headers: { "Content-Type": "application/json" } });
+    },
+    async put(req, res) {
+      store.set(req.url, await res.text());
+    },
+    async delete(req) {
+      return store.delete(req.url);
+    },
+  };
+  const previous = globalThis.caches;
+  globalThis.caches = { default: cache };
+  return () => {
+    if (previous === undefined) delete globalThis.caches;
+    else globalThis.caches = previous;
+  };
+}
+
+/**
+ * Replaces global fetch for Cloudflare API calls. `routes` maps
+ * "METHOD /path?query" (path relative to /client/v4) to a function returning
+ * { status?, result?, errors? }. Unmatched calls fail the test loudly.
+ */
+function mockCloudflare(routes) {
+  const calls = [];
+  const previous = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(String(input));
+    const method = init.method || "GET";
+    const key = `${method} ${url.pathname.replace("/client/v4", "")}${url.search}`;
+    calls.push({
+      key,
+      body: init.body ? JSON.parse(init.body) : undefined,
+      auth: init.headers?.Authorization,
+    });
+    const respond = routes[key];
+    if (!respond) {
+      return new Response(JSON.stringify({ success: false, errors: [{ code: 9999, message: `unmocked ${key}` }] }), { status: 500 });
+    }
+    const { status = 200, result = null, errors = [] } = respond();
+    return new Response(
+      JSON.stringify({ success: status < 400 && errors.length === 0, errors, result }),
+      { status, headers: { "Content-Type": "application/json" } },
+    );
+  };
+  return {
+    calls,
+    restore() {
+      globalThis.fetch = previous;
+    },
+  };
+}
+
+const ZONE = { id: "zone123", name: "ids.loc.cc", account: { id: "acc456" } };
+
+async function loginCookieFor(env) {
+  const res = await worker.fetch(
+    new Request("http://localhost/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: `password=${encodeURIComponent(env.INBOX_PASSWORD)}`,
+    }),
+    env,
+  );
+  return `inbox_session=${sessionValueFrom(getSetCookie(res)[0])}`;
+}
+
+async function getSettings(env, cookie) {
+  const res = await worker.fetch(
+    new Request("http://localhost/settings", { headers: { Cookie: cookie } }),
+    env,
+  );
+  return { status: res.status, html: await res.text() };
+}
+
+function csrfFrom(html) {
+  const m = html.match(/name="csrf" value="([0-9a-f]+)"/);
+  assert.ok(m, "settings form should carry a csrf token");
+  return m[1];
+}
+
+function settingsPost(env, cookie, fields, headers = {}) {
+  return worker.fetch(
+    new Request("http://localhost/settings", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Cookie: cookie,
+        ...headers,
+      },
+      body: new URLSearchParams(fields).toString(),
+    }),
+    env,
+  );
+}
+
+/* ---------------------------- list cache & refresh --------------------------- */
+
+test("list cache: repeat refreshes hit the cache, force=1 bypasses it, ?q= is cached per query", async () => {
+  const restore = installCacheMock();
+  try {
+    const env = { MAILBOX: new MockKV() };
+    await seedEmail(env, "first", "Body one");
+    await seedEmail(env, "second", "Body two");
+    const reads = env.MAILBOX.listCalls; // seeding also scans for retention
+
+    const miss = await worker.fetch(new Request("http://localhost/"), env);
+    assert.match(await miss.text(), /second/);
+    assert.equal(env.MAILBOX.listCalls, reads + 1);
+
+    // Automatic refresh with nothing changed: served from cache, no KV scan.
+    const hit = await worker.fetch(new Request("http://localhost/"), env);
+    assert.match(await hit.text(), /second/);
+    assert.equal(env.MAILBOX.listCalls, reads + 1, "cache hit must not scan KV");
+
+    // Manual refresh bypasses the cache.
+    await worker.fetch(new Request("http://localhost/?force=1"), env);
+    assert.equal(env.MAILBOX.listCalls, reads + 2);
+
+    // Each search query has its own entry.
+    await worker.fetch(new Request("http://localhost/?q=two"), env);
+    assert.equal(env.MAILBOX.listCalls, reads + 3);
+    await worker.fetch(new Request("http://localhost/?q=two"), env);
+    assert.equal(env.MAILBOX.listCalls, reads + 3);
+  } finally {
+    restore();
+  }
+});
+
+test("list cache: new mail invalidates every cached list (default and ?q=) immediately", async () => {
+  const restore = installCacheMock();
+  try {
+    const env = { MAILBOX: new MockKV() };
+    await seedEmail(env, "first", "alpha");
+    await worker.fetch(new Request("http://localhost/"), env);
+    await worker.fetch(new Request("http://localhost/?q=alpha"), env);
+
+    await seedEmail(env, "second", "beta");
+    const home = await worker.fetch(new Request("http://localhost/"), env);
+    assert.match(await home.text(), /second/);
+    const search = await worker.fetch(new Request("http://localhost/?q=alpha"), env);
+    assert.match(await search.text(), /first/);
+    const searchNew = await worker.fetch(new Request("http://localhost/?q=beta"), env);
+    assert.match(await searchNew.text(), /second/);
+  } finally {
+    restore();
+  }
+});
+
+test("list cache: deleting a mail purges the default list immediately", async () => {
+  const restore = installCacheMock();
+  try {
+    const env = { MAILBOX: new MockKV() };
+    await seedEmail(env, "doomed", "bye");
+    const api = await worker.fetch(new Request("http://localhost/api/emails"), env);
+    const { emails } = await api.json();
+    assert.equal(emails.length, 1);
+    const id = emails[0].id;
+
+    // Delete through the UI form path; the redirect target must not be stale.
+    await worker.fetch(
+      new Request(`http://localhost/mail/${id}`, { method: "POST" }),
+      env,
+    );
+    const after = await worker.fetch(new Request("http://localhost/"), env);
+    assert.doesNotMatch(await after.text(), /doomed/);
+
+    // Re-cache, then delete through the API path.
+    // New mail is hidden by the cache until a forced refresh (by design).
+    await seedEmail(env, "again", "still here");
+    await worker.fetch(new Request("http://localhost/?force=1"), env);
+    const api2 = await (await worker.fetch(new Request("http://localhost/api/emails"), env)).json();
+    await worker.fetch(
+      new Request(`http://localhost/api/emails/${api2.emails[0].id}`, { method: "DELETE" }),
+      env,
+    );
+    const after2 = await worker.fetch(new Request("http://localhost/"), env);
+    assert.doesNotMatch(await after2.text(), /again/);
+  } finally {
+    restore();
+  }
+});
+
+test("list page: refresh bar, manual refresh link keeps q, nonce-scoped script only on the list", async () => {
+  const restore = installCacheMock();
+  try {
+    const env = { MAILBOX: new MockKV() };
+    await seedEmail(env, "hello world", "searchable body");
+
+    const res = await worker.fetch(new Request("http://localhost/?q=searchable"), env);
+    const csp = res.headers.get("content-security-policy");
+    const nonce = csp.match(/script-src 'nonce-([0-9a-f]+)'/)?.[1];
+    assert.ok(nonce, "list page CSP should allow exactly one nonce'd script");
+    const html = await res.text();
+    assert.match(html, new RegExp(`<script nonce="${nonce}">`));
+    assert.match(html, /id="refresh-bar"/);
+    assert.match(html, /上次刷新/);
+    assert.match(html, /href="\/\?q=searchable&amp;force=1"/);
+    assert.match(html, /id="search-q"/);
+    // The search term is kept in the box so auto refresh can't drop it.
+    assert.match(html, /name="q" value="searchable"/);
+
+    // Detail page: no scripts at all.
+    const id = (await (await worker.fetch(new Request("http://localhost/api/emails"), env)).json()).emails[0].id;
+    const detail = await worker.fetch(new Request(`http://localhost/mail/${id}`), env);
+    assert.equal(detail.headers.get("content-security-policy").includes("script-src"), false);
+    assert.doesNotMatch(await detail.text(), /<script/);
+  } finally {
+    restore();
+  }
+});
+
+/* ---------------------------------- settings --------------------------------- */
+
+test("settings: requires login, redirects to /login when signed out", async () => {
+  const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret" };
+  const res = await worker.fetch(new Request("http://localhost/settings"), env);
+  assert.equal(res.status, 303);
+  const loc = new URL(res.headers.get("location"), "http://localhost");
+  assert.equal(loc.pathname, "/login");
+  assert.equal(loc.searchParams.get("next"), "/settings");
+});
+
+test("settings: without INBOX_PASSWORD the page is disabled and POST is refused", async () => {
+  const env = { MAILBOX: new MockKV(), CF_API_TOKEN: "cf_test_token_xyz" };
+  const page = await worker.fetch(new Request("http://localhost/settings"), env);
+  const html = await page.text();
+  assert.match(html, /请先设置 INBOX_PASSWORD/);
+  assert.doesNotMatch(html, /name="csrf"/);
+
+  const post = await worker.fetch(
+    new Request("http://localhost/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: "action=apply&confirm=1",
+    }),
+    env,
+  );
+  assert.equal(post.status, 403);
+});
+
+test("settings: shows defaults and missing-token guidance; POST without token makes no API calls", async () => {
+  const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret" };
+  const cookie = await loginCookieFor(env);
+  const { status, html } = await getSettings(env, cookie);
+  assert.equal(status, 200);
+  assert.match(html, /value="ids\.loc\.cc"/);
+  assert.match(html, /value="ems"/);
+  assert.match(html, /value="https:\/\/ems\.ids\.loc\.cc\/"/);
+  assert.match(html, /未配置 CF_API_TOKEN/);
+  assert.match(html, /Email Routing Rules · Edit/);
+  assert.match(html, /Workers Scripts · Edit/);
+  assert.match(html, /wrangler secret put CF_API_TOKEN/);
+
+  const mock = mockCloudflare({});
+  try {
+    const res = await settingsPost(env, cookie, { csrf: csrfFrom(html), action: "check", domain: "ids.loc.cc", localPart: "ems", inboxUrl: "https://ems.ids.loc.cc/" });
+    assert.equal(res.status, 400);
+    assert.match(await res.text(), /未配置 CF_API_TOKEN/);
+    assert.equal(mock.calls.length, 0);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("settings: CSRF — missing token or foreign Origin is rejected before any API call", async () => {
+  const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret", CF_API_TOKEN: "cf_test_token_xyz" };
+  const cookie = await loginCookieFor(env);
+  const { html } = await getSettings(env, cookie);
+  const csrf = csrfFrom(html);
+  const base = { action: "check", domain: "ids.loc.cc", localPart: "ems", inboxUrl: "https://ems.ids.loc.cc/" };
+
+  const mock = mockCloudflare({});
+  try {
+    const noToken = await settingsPost(env, cookie, base);
+    assert.equal(noToken.status, 403);
+
+    const badToken = await settingsPost(env, cookie, { ...base, csrf: "0".repeat(64) });
+    assert.equal(badToken.status, 403);
+
+    const crossSite = await settingsPost(env, cookie, { ...base, csrf }, { Origin: "https://evil.example" });
+    assert.equal(crossSite.status, 403);
+    assert.match(await crossSite.text(), /CSRF/);
+
+    assert.equal(mock.calls.length, 0);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("settings: check reports all four items and never echoes the token", async () => {
+  const env = {
+    MAILBOX: new MockKV(),
+    INBOX_PASSWORD: "s3cret",
+    CF_API_TOKEN: "cf_test_token_DO_NOT_SHOW",
+  };
+  const cookie = await loginCookieFor(env);
+  const { html } = await getSettings(env, cookie);
+  assert.doesNotMatch(html, /cf_test_token_DO_NOT_SHOW/);
+
+  const mock = mockCloudflare({
+    "GET /zones?name=ids.loc.cc": () => ({ result: [ZONE] }),
+    "GET /zones/zone123/email/routing": () => ({ result: { enabled: true } }),
+    "GET /zones/zone123/email/routing/rules": () => ({
+      result: [{
+        id: "r1",
+        name: "ems",
+        enabled: true,
+        matchers: [{ type: "literal", field: "to", value: "ems@ids.loc.cc" }],
+        actions: [{ type: "worker", value: ["cloudflare-email-inbox"] }],
+      }],
+    }),
+    "GET /accounts/acc456/workers/domains": () => ({
+      result: [{ hostname: "ems.ids.loc.cc", service: "cloudflare-email-inbox" }],
+    }),
+  });
+  try {
+    const res = await settingsPost(env, cookie, { csrf: csrfFrom(html), action: "check", domain: "ids.loc.cc", localPart: "ems", inboxUrl: "https://ems.ids.loc.cc/" });
+    assert.equal(res.status, 200);
+    const out = await res.text();
+    assert.equal((out.match(/✓ 正常/g) || []).length, 4);
+    assert.doesNotMatch(out, /cf_test_token_DO_NOT_SHOW/);
+    assert.equal(mock.calls.length, 4);
+    for (const c of mock.calls) {
+      assert.equal(c.auth, "Bearer cf_test_token_DO_NOT_SHOW");
+    }
+    assert.equal(mock.calls.every((c) => c.body === undefined), true, "check is read-only");
+  } finally {
+    mock.restore();
+  }
+});
+
+test("settings: Cloudflare error messages are shown on the page, not swallowed", async () => {
+  const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret", CF_API_TOKEN: "cf_test_token_xyz" };
+  const cookie = await loginCookieFor(env);
+  const { html } = await getSettings(env, cookie);
+
+  const mock = mockCloudflare({
+    "GET /zones?name=ids.loc.cc": () => ({
+      status: 403,
+      errors: [{ code: 10000, message: "Authentication error" }],
+    }),
+  });
+  try {
+    const res = await settingsPost(env, cookie, { csrf: csrfFrom(html), action: "check", domain: "ids.loc.cc", localPart: "ems", inboxUrl: "https://ems.ids.loc.cc/" });
+    const out = await res.text();
+    assert.match(out, /\[10000\] Authentication error/);
+    assert.match(out, /GET \/zones\?name=ids\.loc\.cc 失败/);
+    // Dependent rows are skipped, not reported as passing.
+    assert.match(out, /— 跳过/);
+    assert.equal(mock.calls.length, 1);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("settings: zone missing gives an actionable message", async () => {
+  const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret", CF_API_TOKEN: "cf_test_token_xyz" };
+  const cookie = await loginCookieFor(env);
+  const { html } = await getSettings(env, cookie);
+  const mock = mockCloudflare({ "GET /zones?name=ids.loc.cc": () => ({ result: [] }) });
+  try {
+    const res = await settingsPost(env, cookie, { csrf: csrfFrom(html), action: "check", domain: "ids.loc.cc", localPart: "ems", inboxUrl: "https://ems.ids.loc.cc/" });
+    assert.match(await res.text(), /未找到域名 ids\.loc\.cc 对应的 zone/);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("settings: apply requires the MX confirmation checkbox", async () => {
+  const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret", CF_API_TOKEN: "cf_test_token_xyz" };
+  const cookie = await loginCookieFor(env);
+  const { html } = await getSettings(env, cookie);
+  const mock = mockCloudflare({});
+  try {
+    const res = await settingsPost(env, cookie, { csrf: csrfFrom(html), action: "apply", domain: "ids.loc.cc", localPart: "ems", inboxUrl: "https://ems.ids.loc.cc/" });
+    assert.equal(res.status, 400);
+    assert.match(await res.text(), /勾选确认/);
+    assert.equal(mock.calls.length, 0);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("settings: apply enables routing, creates the Worker rule and binds the custom domain, in order", async () => {
+  const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret", CF_API_TOKEN: "cf_test_token_xyz" };
+  const cookie = await loginCookieFor(env);
+  const { html } = await getSettings(env, cookie);
+
+  let enabled = false;
+  let ruleCreated = false;
+  let domainBound = false;
+  const mock = mockCloudflare({
+    "GET /zones?name=ids.loc.cc": () => ({ result: [ZONE] }),
+    "GET /zones/zone123/email/routing": () => ({ result: { enabled } }),
+    "POST /zones/zone123/email/routing/dns": () => {
+      enabled = true;
+      return { result: { enabled: true } };
+    },
+    "GET /zones/zone123/email/routing/rules": () => ({
+      result: ruleCreated
+        ? [{ id: "r1", name: "Send", enabled: true, matchers: [{ type: "literal", field: "to", value: "ems@ids.loc.cc" }], actions: [{ type: "worker", value: ["cloudflare-email-inbox"] }] }]
+        : [],
+    }),
+    "POST /zones/zone123/email/routing/rules": () => {
+      ruleCreated = true;
+      return { result: { id: "r1" } };
+    },
+    "GET /accounts/acc456/workers/domains": () => ({
+      result: domainBound ? [{ hostname: "ems.ids.loc.cc", service: "cloudflare-email-inbox" }] : [],
+    }),
+    "PUT /accounts/acc456/workers/domains": () => {
+      domainBound = true;
+      return { result: { hostname: "ems.ids.loc.cc" } };
+    },
+  });
+  try {
+    const res = await settingsPost(env, cookie, {
+      csrf: csrfFrom(html),
+      action: "apply",
+      confirm: "1",
+      domain: "ids.loc.cc",
+      localPart: "ems",
+      inboxUrl: "https://ems.ids.loc.cc/",
+    });
+    assert.equal(res.status, 200);
+    const out = await res.text();
+    assert.match(out, /配置执行结果/);
+    assert.equal((out.match(/完成/g) || []).length >= 3, true);
+    assert.equal((out.match(/✓ 正常/g) || []).length, 4);
+
+    const writes = mock.calls.filter((c) => c.key.startsWith("POST") || c.key.startsWith("PUT"));
+    assert.deepEqual(writes.map((c) => c.key), [
+      "POST /zones/zone123/email/routing/dns",
+      "POST /zones/zone123/email/routing/rules",
+      "PUT /accounts/acc456/workers/domains",
+    ]);
+    assert.deepEqual(writes[0].body, { name: "ids.loc.cc" });
+    assert.deepEqual(writes[1].body, {
+      name: "Send ems@ids.loc.cc to cloudflare-email-inbox",
+      enabled: true,
+      matchers: [{ type: "literal", field: "to", value: "ems@ids.loc.cc" }],
+      actions: [{ type: "worker", value: ["cloudflare-email-inbox"] }],
+    });
+    assert.deepEqual(writes[2].body, {
+      hostname: "ems.ids.loc.cc",
+      service: "cloudflare-email-inbox",
+      zone_id: "zone123",
+      zone_name: "ids.loc.cc",
+      enabled: true,
+      previews_enabled: false,
+    });
+  } finally {
+    mock.restore();
+  }
+});
+
+test("settings: apply stops at the first failing step and shows Cloudflare's message", async () => {
+  const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret", CF_API_TOKEN: "cf_test_token_xyz" };
+  const cookie = await loginCookieFor(env);
+  const { html } = await getSettings(env, cookie);
+  const mock = mockCloudflare({
+    "GET /zones?name=ids.loc.cc": () => ({ result: [ZONE] }),
+    "GET /zones/zone123/email/routing": () => ({ result: { enabled: true } }),
+    "GET /zones/zone123/email/routing/rules": () => ({ result: [] }),
+    "POST /zones/zone123/email/routing/rules": () => ({
+      status: 400,
+      errors: [{ code: 2007, message: "Invalid Input: destination not allowed" }],
+    }),
+  });
+  try {
+    const res = await settingsPost(env, cookie, {
+      csrf: csrfFrom(html),
+      action: "apply",
+      confirm: "1",
+      domain: "ids.loc.cc",
+      localPart: "ems",
+      inboxUrl: "https://ems.ids.loc.cc/",
+    });
+    const out = await res.text();
+    assert.match(out, /\[2007\] Invalid Input: destination not allowed/);
+    assert.equal(mock.calls.some((c) => c.key.startsWith("PUT")), false, "domain binding must not run after a failure");
+  } finally {
+    mock.restore();
+  }
+});
+
+test("settings: apply never overwrites an existing rule that points elsewhere", async () => {
+  const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret", CF_API_TOKEN: "cf_test_token_xyz" };
+  const cookie = await loginCookieFor(env);
+  const { html } = await getSettings(env, cookie);
+  const mock = mockCloudflare({
+    "GET /zones?name=ids.loc.cc": () => ({ result: [ZONE] }),
+    "GET /zones/zone123/email/routing": () => ({ result: { enabled: true } }),
+    "GET /zones/zone123/email/routing/rules": () => ({
+      result: [{ id: "old", name: "to-gmail", enabled: true, matchers: [{ type: "literal", field: "to", value: "ems@ids.loc.cc" }], actions: [{ type: "forward", value: ["me@gmail.com"] }] }],
+    }),
+  });
+  try {
+    const res = await settingsPost(env, cookie, {
+      csrf: csrfFrom(html),
+      action: "apply",
+      confirm: "1",
+      domain: "ids.loc.cc",
+      localPart: "ems",
+      inboxUrl: "https://ems.ids.loc.cc/",
+    });
+    const out = await res.text();
+    assert.match(out, /未做修改/);
+    assert.equal(mock.calls.some((c) => c.key.startsWith("POST") || c.key.startsWith("PUT")), false);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("settings: invalid inputs are rejected before any API call", async () => {
+  const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret", CF_API_TOKEN: "cf_test_token_xyz" };
+  const cookie = await loginCookieFor(env);
+  const { html } = await getSettings(env, cookie);
+  const csrf = csrfFrom(html);
+  const mock = mockCloudflare({});
+  try {
+    const http = await settingsPost(env, cookie, { csrf, action: "check", domain: "ids.loc.cc", localPart: "ems", inboxUrl: "http://ems.ids.loc.cc/" });
+    assert.equal(http.status, 400);
+    assert.match(await http.text(), /https:\/\//);
+
+    const other = await settingsPost(env, cookie, { csrf, action: "check", domain: "ids.loc.cc", localPart: "ems", inboxUrl: "https://mail.other.com/" });
+    assert.match(await other.text(), /子域名/);
+
+    const badLocal = await settingsPost(env, cookie, { csrf, action: "check", domain: "ids.loc.cc", localPart: "e m s", inboxUrl: "https://ems.ids.loc.cc/" });
+    assert.match(await badLocal.text(), /本地部分/);
+
+    assert.equal(mock.calls.length, 0);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("settings: CF_ZONE_ID that points at another zone is refused", async () => {
+  const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret", CF_API_TOKEN: "cf_test_token_xyz", CF_ZONE_ID: "zone999" };
+  const cookie = await loginCookieFor(env);
+  const { html } = await getSettings(env, cookie);
+  const mock = mockCloudflare({
+    "GET /zones/zone999": () => ({ result: { id: "zone999", name: "other.com" } }),
+  });
+  try {
+    const res = await settingsPost(env, cookie, { csrf: csrfFrom(html), action: "check", domain: "ids.loc.cc", localPart: "ems", inboxUrl: "https://ems.ids.loc.cc/" });
+    assert.match(await res.text(), /CF_ZONE_ID 对应的 zone 是 other\.com/);
+  } finally {
+    mock.restore();
+  }
+});
+
+/* --------------------------------- retention --------------------------------- */
+
+// Gives each arrival a distinct, increasing timestamp so key order is arrival order.
+function withMonotonicClock(start = 1_800_000_000_000) {
+  const real = Date.now;
+  let t = start;
+  Date.now = () => (t += 1);
+  return () => {
+    Date.now = real;
+  };
+}
+
+async function storedSubjects(env) {
+  return [...env.MAILBOX.store.keys()]
+    .filter((k) => k.startsWith("mail:"))
+    .sort()
+    .map((k) => JSON.parse(env.MAILBOX.store.get(k)).subject);
+}
+
+test("retention: 105 arrivals leave exactly the newest 100 and delete the oldest 5", async () => {
+  const restoreClock = withMonotonicClock();
+  const restoreCache = installCacheMock();
+  try {
+    const env = { MAILBOX: new MockKV() };
+    for (let i = 0; i < 105; i++) {
+      await seedEmail(env, `mail-${i}`, `body ${i}`);
+    }
+    const subjects = await storedSubjects(env);
+    assert.equal(subjects.length, 100);
+    assert.deepEqual(
+      subjects,
+      Array.from({ length: 100 }, (_, i) => `mail-${i + 5}`),
+      "kept messages must be the newest 100, in arrival order",
+    );
+
+    // The list page and API show only what was kept.
+    const api = await (await worker.fetch(new Request("http://localhost/api/emails"), env)).json();
+    assert.equal(api.count, 100);
+    const page = await (await worker.fetch(new Request("http://localhost/?force=1"), env)).text();
+    assert.match(page, /mail-104/);
+    assert.doesNotMatch(page, /mail-0</);
+  } finally {
+    restoreCache();
+    restoreClock();
+  }
+});
+
+test("retention: at steady state each arrival costs one list, one put and one delete", async () => {
+  const restoreClock = withMonotonicClock();
+  try {
+    const env = { MAILBOX: new MockKV() };
+    for (let i = 0; i < 100; i++) await seedEmail(env, `full-${i}`, "x");
+    assert.equal(env.MAILBOX.store.size, 100);
+
+    const lists = env.MAILBOX.listCalls;
+    const deletes = env.MAILBOX.deleteCalls;
+    await seedEmail(env, "overflow", "x");
+    assert.equal(env.MAILBOX.listCalls - lists, 1, "retention check is a single list");
+    assert.equal(env.MAILBOX.deleteCalls - deletes, 1, "only the single excess message is deleted");
+    assert.equal(env.MAILBOX.store.size, 100);
+    assert.equal((await storedSubjects(env)).at(-1), "overflow");
+  } finally {
+    restoreClock();
+  }
+});
+
+test("retention: a store already over the cap is trimmed on the next arrival", async () => {
+  const restoreClock = withMonotonicClock();
+  try {
+    const env = { MAILBOX: new MockKV() };
+    // 130 legacy messages from before the cap existed (oldest first).
+    for (let i = 0; i < 130; i++) {
+      const ts = String(1_700_000_000_000 + i).padStart(13, "0");
+      env.MAILBOX.store.set(
+        `mail:${ts}-legacy${i}`,
+        JSON.stringify({ id: `legacy${i}`, subject: `legacy-${i}`, receivedAt: new Date(1_700_000_000_000 + i).toISOString() }),
+      );
+    }
+    await seedEmail(env, "newest", "x");
+    const subjects = await storedSubjects(env);
+    assert.equal(subjects.length, 100);
+    assert.equal(subjects.at(-1), "newest");
+    assert.equal(subjects.includes("legacy-30"), false, "oldest legacy messages are removed");
+    assert.equal(subjects.includes("legacy-31"), true);
+  } finally {
+    restoreClock();
+  }
+});
+
+test("retention: a failed delete does not fail delivery and is retried on the next arrival", async () => {
+  const restoreClock = withMonotonicClock();
+  try {
+    const env = { MAILBOX: new MockKV() };
+    for (let i = 0; i < 100; i++) await seedEmail(env, `ok-${i}`, "x");
+
+    const realDelete = env.MAILBOX.delete.bind(env.MAILBOX);
+    let failOnce = true;
+    env.MAILBOX.delete = async (key) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("transient KV error");
+      }
+      return realDelete(key);
+    };
+    // Must resolve normally even though the trim delete failed.
+    await seedEmail(env, "during-error", "x");
+    assert.equal(env.MAILBOX.store.size, 101);
+
+    await seedEmail(env, "after-error", "x");
+    assert.equal(env.MAILBOX.store.size, 100);
+  } finally {
+    restoreClock();
+  }
 });
