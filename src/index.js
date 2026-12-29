@@ -164,7 +164,7 @@ export default {
 
       if (url.pathname === "/settings") {
         if (request.method === "GET") {
-          return htmlResponse(await renderSettings(env));
+          return htmlResponse(await settingsPageForGet(env, url));
         }
         if (request.method === "POST") {
           return await handleSettingsPost(request, env, url);
@@ -613,6 +613,15 @@ function page(title, bodyHtml, { logout = false, script = "", scriptNonce = "" }
   .warning ul { margin: 0; padding-left: 20px; }
   .warning p { margin: 8px 0 0; }
   .warning code, .muted code, .alert-danger code { background: rgba(0,0,0,0.05); padding: 1px 6px; border-radius: 6px; }
+  .mail-table th, .mail-table td { vertical-align: middle; }
+  .mail-table tr:first-child td { background: #f8fafc; }
+  .inline-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; }
+  .inline-row input { padding: 9px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; min-width: 200px; }
+  .inline-row label { font-size: 14px; color: #475569; }
+  .notice-ok { background: #f0fdf4; border: 1px solid #86efac; color: #166534; border-radius: 12px; padding: 12px 16px; margin: 12px 0; }
+  .badge-warn { font-size: 12px; background: #fef3c7; color: #92400e; border-radius: 999px; padding: 2px 8px; white-space: nowrap; }
+  .btn-link { color: #475569; font-size: 14px; }
+  button.danger { background: #fff; color: #dc2626; border: 1px solid #fecaca; }
 </style>
 </head>
 <body>
@@ -796,23 +805,32 @@ const DEFAULT_SETTINGS = {
   inboxUrl: "https://ems.ids.loc.cc/",
 };
 const CSRF_MESSAGE = "settings-csrf-v1";
+const RULES_PER_PAGE = 50; // maximum allowed by the routing rules list endpoint
+const RULES_MAX_PAGES = 100; // guard against runaway pagination (5,000 rules)
+const RULE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const MAILBOX_ACTIONS = new Set(["create_address", "delete_ask", "delete_rule"]);
+const TOKEN_MISSING_MESSAGE =
+  "未配置 CF_API_TOKEN，无法调用 Cloudflare API。请按页面提示创建 token 并设置 secret。";
 
+// Errors whose message is written for the user and can be shown verbatim.
 class CloudflareApiError extends Error {}
+class OperationRefused extends Error {}
 
 function newNonce() {
   return crypto.randomUUID().replace(/-/g, "");
 }
 
 // Stateless CSRF token derived from the password. Cross-site pages can't read
-// it, and it is only rendered into the settings form of an authenticated user.
+// it, and it is only rendered into the settings forms of an authenticated user.
 async function csrfToken(env) {
   if (!env.INBOX_PASSWORD) return "";
   return hmacHex(env.INBOX_PASSWORD, CSRF_MESSAGE);
 }
 
-// Thin wrapper over the Cloudflare REST API. Errors carry Cloudflare's own
-// message text so the settings page can show it. The token is never logged.
-async function cfApi(env, method, path, body) {
+// Thin wrapper over the Cloudflare REST API. Returns the whole JSON body so
+// callers can read result_info for pagination. Errors carry Cloudflare's own
+// message text. The token is never logged or rendered.
+async function cfApiRaw(env, method, path, body) {
   let res;
   try {
     res = await fetch(CF_API + path, {
@@ -843,11 +861,17 @@ async function cfApi(env, method, path, body) {
       : `HTTP ${res.status}${res.statusText ? " " + res.statusText : ""}`;
     throw new CloudflareApiError(`${method} ${path} 失败：${detail}`);
   }
-  return data.result;
+  return data;
+}
+
+async function cfApi(env, method, path, body) {
+  return (await cfApiRaw(env, method, path, body)).result;
 }
 
 function errText(err) {
-  if (err instanceof CloudflareApiError) return err.message;
+  if (err instanceof CloudflareApiError || err instanceof OperationRefused) {
+    return err.message;
+  }
   console.error("Settings operation failed:", err);
   return `意外错误：${err?.message || err}`;
 }
@@ -870,19 +894,44 @@ async function checkRow(label, fn) {
   }
 }
 
-function parseSettingsForm(form) {
-  const errors = [];
-  const domain = String(form.get("domain") ?? "")
+// Runs a mutating step and turns any failure into a visible notice.
+async function runOperation(fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    return fail(errText(err));
+  }
+}
+
+function normalizeDomain(value) {
+  return String(value ?? "")
     .trim()
     .toLowerCase()
     .replace(/\.$/, "");
-  const localPart = String(form.get("localPart") ?? "").trim().toLowerCase();
+}
+
+function isValidDomain(domain) {
+  return /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(domain);
+}
+
+function normalizeLocalPart(value) {
+  return String(value ?? "").trim().toLowerCase();
+}
+
+function isValidLocalPart(localPart) {
+  return /^[a-z0-9][a-z0-9._+-]{0,63}$/.test(localPart);
+}
+
+function parseSettingsForm(form) {
+  const errors = [];
+  const domain = normalizeDomain(form.get("domain"));
+  const localPart = normalizeLocalPart(form.get("localPart"));
   const inboxUrl = String(form.get("inboxUrl") ?? "").trim();
 
-  if (!/^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(domain)) {
+  if (!isValidDomain(domain)) {
     errors.push("域名格式不正确，例如 ids.loc.cc。");
   }
-  if (!/^[a-z0-9][a-z0-9._+-]{0,63}$/.test(localPart)) {
+  if (!isValidLocalPart(localPart)) {
     errors.push("收信地址的本地部分只能包含字母、数字和 . _ + -，例如 ems。");
   }
 
@@ -925,7 +974,19 @@ function parseSettingsForm(form) {
   return { values, cfg, errors };
 }
 
-// Accepts the zone apex only. CF_ZONE_ID (if set) must be the same zone.
+/* ------------------------------- zones & config ------------------------------ */
+
+async function findZoneByName(env, domain) {
+  const zones = await cfApi(env, "GET", `/zones?name=${encodeURIComponent(domain)}`);
+  if (!zones.length) {
+    throw new CloudflareApiError(
+      `未找到域名 ${domain} 对应的 zone。请确认该域名已添加到这个 Cloudflare 账户，且 token 具有 Zone · Zone 读取权限。`,
+    );
+  }
+  return zones[0];
+}
+
+// Configuration flows honour CF_ZONE_ID: it must be the configured domain's zone.
 async function resolveZone(env, domain) {
   if (env.CF_ZONE_ID) {
     const zone = await cfApi(env, "GET", `/zones/${encodeURIComponent(env.CF_ZONE_ID)}`);
@@ -936,13 +997,7 @@ async function resolveZone(env, domain) {
     }
     return zone;
   }
-  const zones = await cfApi(env, "GET", `/zones?name=${encodeURIComponent(domain)}`);
-  if (!zones.length) {
-    throw new CloudflareApiError(
-      `未找到域名 ${domain} 对应的 zone。请确认该域名已添加到这个 Cloudflare 账户，且 token 具有 Zone · Zone 读取权限。`,
-    );
-  }
-  return zones[0];
+  return findZoneByName(env, domain);
 }
 
 async function resolveContext(env, cfg) {
@@ -954,13 +1009,19 @@ async function resolveContext(env, cfg) {
   };
 }
 
+/* ---------------------------- Email Routing rules ---------------------------- */
+
+function ruleAddress(rule) {
+  const m = (rule.matchers || []).find((x) => x.type === "literal" && x.field === "to");
+  return m ? String(m.value || "").toLowerCase() : null;
+}
+
+function isCatchAllRule(rule) {
+  return (rule.matchers || []).some((m) => m.type === "all");
+}
+
 function ruleMatchesAddress(rule, address) {
-  return (rule.matchers || []).some(
-    (m) =>
-      m.type === "literal" &&
-      m.field === "to" &&
-      String(m.value || "").toLowerCase() === address,
-  );
+  return ruleAddress(rule) === address;
 }
 
 function ruleRunsWorker(rule) {
@@ -969,15 +1030,48 @@ function ruleRunsWorker(rule) {
   );
 }
 
-function describeActions(rule) {
-  const parts = (rule.actions || []).map(
-    (a) => `${a.type}${a.value?.length ? `(${a.value.join(", ")})` : ""}`,
-  );
-  return parts.length ? parts.join(", ") : "无动作";
+function describeAction(a) {
+  const values = a.value || [];
+  if (a.type === "worker") return `发送到 Worker ${values.join(", ")}`;
+  if (a.type === "forward") return `转发到 ${values.join(", ")}`;
+  if (a.type === "drop") return "丢弃";
+  return a.type || "未知动作";
 }
 
-// Read-only check. Each row is independent, so one failing API call doesn't
-// hide the others; every failure shows Cloudflare's message.
+function describeActions(rule) {
+  const parts = (rule.actions || []).map(describeAction);
+  return parts.length ? parts.join("；") : "无动作";
+}
+
+// Reads every page of a zone's routing rules. Stops on an empty page, or once
+// result_info.total_count is reached (or, without a total, on a short page).
+async function listEmailRules(env, zoneId) {
+  const rules = [];
+  for (let page = 1; page <= RULES_MAX_PAGES; page++) {
+    const data = await cfApiRaw(
+      env,
+      "GET",
+      `/zones/${zoneId}/email/routing/rules?page=${page}&per_page=${RULES_PER_PAGE}`,
+    );
+    const batch = data.result || [];
+    rules.push(...batch);
+    const total = data.result_info?.total_count;
+    const done =
+      batch.length === 0 ||
+      (typeof total === "number" ? rules.length >= total : batch.length < RULES_PER_PAGE);
+    if (done) return rules;
+  }
+  throw new CloudflareApiError(
+    `规则超过 ${RULES_MAX_PAGES * RULES_PER_PAGE} 条，已停止分页读取，请到 Cloudflare 控制台检查。`,
+  );
+}
+
+function getCatchAll(env, zoneId) {
+  return cfApi(env, "GET", `/zones/${zoneId}/email/routing/rules/catch_all`);
+}
+
+// Read-only check of one address. Every row is independent, so one failing API
+// call doesn't hide the others. Each failure shows Cloudflare's message.
 async function checkStatus(env, cfg) {
   let ctx = null;
   const rows = [];
@@ -1002,7 +1096,7 @@ async function checkStatus(env, cfg) {
   rows.push(
     await checkRow("收信路由规则", async () => {
       if (!ctx) return skip();
-      const rules = await cfApi(env, "GET", `/zones/${ctx.zoneId}/email/routing/rules`);
+      const rules = await listEmailRules(env, ctx.zoneId);
       const rule = rules.find((r) => ruleMatchesAddress(r, cfg.address));
       if (!rule) {
         return fail(`没有收信地址 ${cfg.address} 的路由规则（当前共 ${rules.length} 条规则）`);
@@ -1012,7 +1106,7 @@ async function checkStatus(env, cfg) {
         return pass(`规则「${name}」已启用，发送到 Worker ${WORKER_NAME}`);
       }
       return fail(
-        `规则「${name}」${rule.enabled ? "" : "已停用，"}动作为 ${describeActions(rule)}，不是发送到 Worker ${WORKER_NAME}`,
+        `规则「${name}」${rule.enabled ? "" : "已停用，"}动作是「${describeActions(rule)}」，不是发送到 Worker ${WORKER_NAME}`,
       );
     }),
   );
@@ -1021,8 +1115,8 @@ async function checkStatus(env, cfg) {
     await checkRow("Worker 自定义域名", async () => {
       if (!ctx) return skip();
       if (!ctx.accountId) return fail("无法确定 Account ID，请设置 CF_ACCOUNT_ID 变量");
-      const domains = await cfApi(env, "GET", `/accounts/${ctx.accountId}/workers/domains`);
-      const hit = domains.find((d) => d.hostname === cfg.host);
+      const data = await cfApiRaw(env, "GET", `/accounts/${ctx.accountId}/workers/domains`);
+      const hit = (data.result || []).find((d) => d.hostname === cfg.host);
       if (!hit) return fail(`${cfg.host} 尚未绑定到任何 Worker`);
       if (hit.service === WORKER_NAME) {
         return pass(`${cfg.host} 已绑定到 Worker ${WORKER_NAME}`);
@@ -1068,7 +1162,7 @@ async function applySetup(env, cfg) {
   }
 
   try {
-    const rules = await cfApi(env, "GET", `/zones/${ctx.zoneId}/email/routing/rules`);
+    const rules = await listEmailRules(env, ctx.zoneId);
     const rule = rules.find((r) => ruleMatchesAddress(r, cfg.address));
     if (rule && rule.enabled && ruleRunsWorker(rule)) {
       record("创建收信路由规则", "skipped", `规则「${rule.name || rule.id}」已存在`);
@@ -1076,7 +1170,7 @@ async function applySetup(env, cfg) {
       record(
         "创建收信路由规则",
         "failed",
-        `已有规则「${rule.name || rule.id}」（${rule.enabled ? "启用" : "停用"}，动作 ${describeActions(rule)}）。为避免覆盖，未做修改，请到 Cloudflare 控制台确认后处理。`,
+        `已有规则「${rule.name || rule.id}」（${rule.enabled ? "启用" : "停用"}，${describeActions(rule)}）。为避免覆盖，未做修改，请到「邮箱地址」列表或 Cloudflare 控制台确认后处理。`,
       );
       return failed();
     } else {
@@ -1094,7 +1188,9 @@ async function applySetup(env, cfg) {
   }
 
   try {
-    if (!ctx.accountId) throw new CloudflareApiError("无法确定 Account ID，请设置 CF_ACCOUNT_ID 变量");
+    if (!ctx.accountId) {
+      throw new CloudflareApiError("无法确定 Account ID，请设置 CF_ACCOUNT_ID 变量");
+    }
     // PUT is idempotent: it creates the binding or updates it in place.
     await cfApi(env, "PUT", `/accounts/${ctx.accountId}/workers/domains`, {
       hostname: cfg.host,
@@ -1111,6 +1207,236 @@ async function applySetup(env, cfg) {
   }
 
   return { log, failed: false };
+}
+
+/* ------------------------------- mailbox panel ------------------------------- */
+
+// Loads the mailbox panel for one domain. Returns null when the page is
+// disabled or has no token. Errors are returned, not thrown, so they show up
+// next to the forms.
+async function loadMailboxes(env, domain) {
+  if (!env.INBOX_PASSWORD || !env.CF_API_TOKEN) return null;
+  try {
+    const zone = await findZoneByName(env, domain);
+    // A failed catch-all read is shown next to the list, not as a whole-panel error.
+    let catchAllError = null;
+    const [rules, catchAll] = await Promise.all([
+      listEmailRules(env, zone.id),
+      getCatchAll(env, zone.id).catch((err) => {
+        catchAllError = errText(err);
+        return null;
+      }),
+    ]);
+    return { zoneId: zone.id, zoneName: zone.name, rules, catchAll, catchAllError, error: null };
+  } catch (err) {
+    return { error: errText(err), rules: [], catchAll: null };
+  }
+}
+
+async function mailboxFor(env, domain) {
+  return { domain, listing: await loadMailboxes(env, domain) };
+}
+
+async function createMailbox(env, domain, localPart) {
+  const address = `${localPart}@${domain}`;
+  const zone = await findZoneByName(env, domain);
+
+  const routing = await cfApi(env, "GET", `/zones/${zone.id}/email/routing`);
+  if (!routing.enabled) {
+    return fail(
+      `${domain} 的 Email Routing 尚未开启，无法新建邮箱。请先在上方「一键配置」中开启（会修改 MX 记录，需要确认）。`,
+    );
+  }
+
+  const rules = await listEmailRules(env, zone.id);
+  const existing = rules.find((r) => ruleMatchesAddress(r, address));
+  if (existing) {
+    return fail(
+      `地址 ${address} 已存在（规则「${existing.name || existing.id}」，${describeActions(existing)}），未做修改。`,
+    );
+  }
+
+  await cfApi(env, "POST", `/zones/${zone.id}/email/routing/rules`, {
+    name: `Send ${address} to ${WORKER_NAME}`,
+    enabled: true,
+    matchers: [{ type: "literal", field: "to", value: address }],
+    actions: [{ type: "worker", value: [WORKER_NAME] }],
+  });
+  return pass(`已新建 ${address}，发往该地址的邮件将投递到 Worker ${WORKER_NAME}。`);
+}
+
+// Re-reads the zone's rules and checks the target. Used both to build the
+// confirmation and again right before deleting, so a stale form can't delete
+// something unexpected. Only rules inside `domain` can be returned.
+async function findDeletableRule(env, domain, ruleId) {
+  if (!RULE_ID_PATTERN.test(ruleId)) {
+    throw new OperationRefused("规则 ID 格式不正确。");
+  }
+  const zone = await findZoneByName(env, domain);
+  const [rules, catchAll] = await Promise.all([
+    listEmailRules(env, zone.id),
+    getCatchAll(env, zone.id),
+  ]);
+  if (catchAll && catchAll.id === ruleId) {
+    throw new OperationRefused("catch-all 规则不能在此页面删除。");
+  }
+  const rule = rules.find((r) => r.id === ruleId);
+  if (!rule) {
+    throw new OperationRefused(`没有找到该规则（ID ${ruleId}），可能已被删除。请刷新列表后重试。`);
+  }
+  if (isCatchAllRule(rule)) {
+    throw new OperationRefused("catch-all 规则不能在此页面删除。");
+  }
+  const address = ruleAddress(rule);
+  if (!address || !address.endsWith(`@${domain}`)) {
+    throw new OperationRefused(`该规则不属于 ${domain}，已拒绝删除。`);
+  }
+  return { zone, rule, address };
+}
+
+async function deleteMailboxRule(env, domain, ruleId) {
+  const { zone, rule, address } = await findDeletableRule(env, domain, ruleId);
+  await cfApi(
+    env,
+    "DELETE",
+    `/zones/${zone.id}/email/routing/rules/${encodeURIComponent(rule.id)}`,
+  );
+  return pass(`已删除 ${address} 的规则「${rule.name || rule.id}」。`);
+}
+
+function statusHtml(enabled) {
+  return enabled ? `<span class="ok">启用</span>` : `<span class="skip">停用</span>`;
+}
+
+function renderNotice(notice) {
+  const cls = notice.ok ? "notice-ok" : "warning";
+  return `<div class="${cls}" role="status">${escapeHtml(notice.text)}</div>`;
+}
+
+function renderRuleTable(listing, csrf, domain) {
+  const catchAll = listing.catchAll;
+  // Some API versions also list the catch-all; show it once, in the top row.
+  const listed = listing.rules.filter((r) => !(catchAll && r.id === catchAll.id));
+
+  const catchAllRow = catchAll
+    ? `<tr data-rule="${escapeAttr(catchAll.id || "")}" class="catchall-row">
+        <td><span class="badge-warn">catch-all</span> 所有未匹配到具体规则的邮件</td>
+        <td>${escapeHtml(catchAll.name || "catch-all")}</td>
+        <td>${statusHtml(catchAll.enabled)}</td>
+        <td>${escapeHtml(describeActions(catchAll))}</td>
+        <td class="muted">不可在此删除</td>
+      </tr>`
+    : "";
+
+  const rows = listed
+    .map((rule) => {
+      const address = ruleAddress(rule);
+      const catchAllLike = isCatchAllRule(rule);
+      const addressCell = catchAllLike
+        ? `<span class="badge-warn">catch-all</span> 所有未匹配到具体规则的邮件`
+        : escapeHtml(address || "（非地址规则）");
+      const actionCell =
+        catchAllLike || !address
+          ? `<span class="muted">不可在此删除</span>`
+          : `<form method="post" action="/settings" class="inline-form">
+              <input type="hidden" name="csrf" value="${escapeAttr(csrf)}" />
+              <input type="hidden" name="action" value="delete_ask" />
+              <input type="hidden" name="domain" value="${escapeAttr(domain)}" />
+              <input type="hidden" name="ruleId" value="${escapeAttr(rule.id)}" />
+              <button type="submit" class="danger">删除</button>
+            </form>`;
+      return `<tr data-rule="${escapeAttr(rule.id)}">
+        <td>${addressCell}</td>
+        <td>${escapeHtml(rule.name || rule.id)}</td>
+        <td>${statusHtml(rule.enabled)}</td>
+        <td>${escapeHtml(describeActions(rule))}</td>
+        <td>${actionCell}</td>
+      </tr>`;
+    })
+    .join("");
+
+  const count = `共 ${listed.length} 条收信规则${catchAll ? "，另有 catch-all 规则" : ""}（已读取全部分页）。`;
+  if (!catchAll && !rows) {
+    return `<p class="muted">该域名下暂无 Email Routing 规则。</p>`;
+  }
+  return `<p class="muted">${escapeHtml(count)}</p>
+    <table class="meta-table mail-table">
+      <tr><td><strong>收信地址</strong></td><td><strong>规则名</strong></td><td><strong>状态</strong></td><td><strong>动作</strong></td><td><strong>操作</strong></td></tr>
+      ${catchAllRow}${rows}
+    </table>`;
+}
+
+function renderDeleteConfirm(csrf, confirm) {
+  return `<div class="alert-danger" role="alert">
+    <strong>确认删除收信地址 ${escapeHtml(confirm.address)}？</strong>
+    <p>将永久删除规则「${escapeHtml(confirm.name)}」。删除后发往 ${escapeHtml(confirm.address)} 的邮件将不再发送到本 Worker，改由 catch-all 规则处理。删除后可以重新新建。</p>
+    <div class="actions-row">
+      <form method="post" action="/settings" class="inline-form">
+        <input type="hidden" name="csrf" value="${escapeAttr(csrf)}" />
+        <input type="hidden" name="action" value="delete_rule" />
+        <input type="hidden" name="confirmDelete" value="1" />
+        <input type="hidden" name="domain" value="${escapeAttr(confirm.domain)}" />
+        <input type="hidden" name="ruleId" value="${escapeAttr(confirm.ruleId)}" />
+        <button type="submit" class="danger-solid">确认删除 ${escapeHtml(confirm.address)}</button>
+      </form>
+      <a class="btn-link" href="/settings?domain=${encodeURIComponent(confirm.domain)}">取消</a>
+    </div>
+  </div>`;
+}
+
+function renderMailboxSection(env, csrf, mailbox) {
+  if (!env.INBOX_PASSWORD) return "";
+  if (!env.CF_API_TOKEN) {
+    return `<h2>邮箱地址</h2>
+      <div class="warning">需先配置 CF_API_TOKEN（见上方说明）后才能查看和管理邮箱地址。</div>`;
+  }
+
+  const domain = mailbox?.domain || DEFAULT_SETTINGS.domain;
+  const listing = mailbox?.listing;
+  let body = "";
+  if (mailbox?.notice) body += renderNotice(mailbox.notice);
+  if (mailbox?.confirm) body += renderDeleteConfirm(csrf, mailbox.confirm);
+  if (listing?.error) {
+    body += `<div class="warning" role="alert">读取规则失败：${escapeHtml(listing.error)}</div>`;
+  } else if (listing) {
+    body += renderRuleTable(listing, csrf, domain);
+    if (listing.catchAllError) {
+      body += `<div class="warning" role="alert">catch-all 规则读取失败：${escapeHtml(listing.catchAllError)}</div>`;
+    }
+  }
+
+  return `<h2>邮箱地址（${escapeHtml(domain)}）</h2>
+    <form method="get" action="/settings" class="inline-row">
+      <label for="mail-domain">域名</label>
+      <input id="mail-domain" name="domain" type="text" value="${escapeAttr(domain)}" required />
+      <button type="submit">刷新列表</button>
+    </form>
+    ${body}
+    <h3>新建邮箱</h3>
+    <form method="post" action="/settings" class="settings-form">
+      <input type="hidden" name="csrf" value="${escapeAttr(csrf)}" />
+      <input type="hidden" name="action" value="create_address" />
+      <label for="new-local">收信地址的本地部分（@ 前面的部分）</label>
+      <input id="new-local" name="newLocal" type="text" placeholder="例如 hello" required />
+      <label for="new-domain">域名</label>
+      <input id="new-domain" name="newDomain" type="text" value="${escapeAttr(domain)}" required />
+      <div class="actions-row"><button type="submit">新建邮箱</button></div>
+      <p class="muted">会创建一条 Custom address 规则，把该地址的邮件发送到本 Worker。地址已存在时不会覆盖。该域名的 Email Routing 未开启时无法新建，请先使用上方「一键配置」。</p>
+    </form>`;
+}
+
+/* ---------------------------------- handlers -------------------------------- */
+
+// GET /settings. ?domain= chooses which domain's mailboxes to list.
+async function settingsPageForGet(env, url) {
+  const raw = url.searchParams.get("domain");
+  const domain = raw === null ? DEFAULT_SETTINGS.domain : normalizeDomain(raw);
+  if (!isValidDomain(domain)) {
+    return renderSettings(env, {
+      mailbox: { domain: DEFAULT_SETTINGS.domain, notice: fail("域名格式不正确，例如 ids.loc.cc。") },
+    });
+  }
+  return renderSettings(env, { mailbox: await mailboxFor(env, domain) });
 }
 
 async function handleSettingsPost(request, env, url) {
@@ -1141,6 +1467,10 @@ async function handleSettingsPost(request, env, url) {
   }
 
   const action = String(form.get("action") ?? "check");
+  if (MAILBOX_ACTIONS.has(action)) {
+    return htmlResponse(await handleMailboxAction(env, action, form));
+  }
+
   const { values, cfg, errors } = parseSettingsForm(form);
   if (errors.length) {
     return htmlResponse(await renderSettings(env, { values, errors }), 400);
@@ -1148,12 +1478,7 @@ async function handleSettingsPost(request, env, url) {
 
   if (!env.CF_API_TOKEN) {
     return htmlResponse(
-      await renderSettings(env, {
-        values,
-        outcome: {
-          error: "未配置 CF_API_TOKEN，无法调用 Cloudflare API。请按页面提示创建 token 并设置 secret。",
-        },
-      }),
+      await renderSettings(env, { values, outcome: { error: TOKEN_MISSING_MESSAGE } }),
       400,
     );
   }
@@ -1174,15 +1499,77 @@ async function handleSettingsPost(request, env, url) {
       await renderSettings(env, {
         values,
         outcome: { type: "apply", log: applied.log, status },
+        mailbox: await mailboxFor(env, values.domain),
       }),
     );
   }
 
   const status = await checkStatus(env, cfg);
   return htmlResponse(
-    await renderSettings(env, { values, outcome: { type: "check", status } }),
+    await renderSettings(env, {
+      values,
+      outcome: { type: "check", status },
+      mailbox: await mailboxFor(env, values.domain),
+    }),
   );
 }
+
+// Create / delete-ask / delete-confirm. Each re-reads the zone before acting.
+async function handleMailboxAction(env, action, form) {
+  if (!env.CF_API_TOKEN) {
+    return renderSettings(env, { outcome: { error: TOKEN_MISSING_MESSAGE } });
+  }
+
+  if (action === "create_address") {
+    const domain = normalizeDomain(form.get("newDomain"));
+    const localPart = normalizeLocalPart(form.get("newLocal"));
+    if (!isValidDomain(domain) || !isValidLocalPart(localPart)) {
+      return renderSettings(env, {
+        mailbox: {
+          domain: DEFAULT_SETTINGS.domain,
+          notice: fail("域名或本地部分格式不正确（本地部分只能包含字母、数字和 . _ + -）。"),
+        },
+      });
+    }
+    const notice = await runOperation(() => createMailbox(env, domain, localPart));
+    return renderSettings(env, {
+      mailbox: { domain, notice, listing: await loadMailboxes(env, domain) },
+    });
+  }
+
+  const domain = normalizeDomain(form.get("domain"));
+  const ruleId = String(form.get("ruleId") ?? "");
+  if (!isValidDomain(domain)) {
+    return renderSettings(env, {
+      mailbox: { domain: DEFAULT_SETTINGS.domain, notice: fail("域名格式不正确。") },
+    });
+  }
+
+  if (action === "delete_ask") {
+    let confirm = null;
+    let notice = null;
+    try {
+      const { rule, address } = await findDeletableRule(env, domain, ruleId);
+      confirm = { domain, ruleId: rule.id, address, name: rule.name || rule.id };
+    } catch (err) {
+      notice = fail(errText(err));
+    }
+    return renderSettings(env, {
+      mailbox: { domain, notice, confirm, listing: await loadMailboxes(env, domain) },
+    });
+  }
+
+  // delete_rule
+  const notice =
+    form.get("confirmDelete") !== "1"
+      ? fail("请先在确认框中确认删除。")
+      : await runOperation(() => deleteMailboxRule(env, domain, ruleId));
+  return renderSettings(env, {
+    mailbox: { domain, notice, listing: await loadMailboxes(env, domain) },
+  });
+}
+
+/* ---------------------------------- rendering ------------------------------- */
 
 function renderStatusTable(rows) {
   const body = rows
@@ -1219,7 +1606,10 @@ function renderOutcome(outcome) {
   return html;
 }
 
-async function renderSettings(env, { values = DEFAULT_SETTINGS, errors = [], outcome = null } = {}) {
+async function renderSettings(
+  env,
+  { values = DEFAULT_SETTINGS, errors = [], outcome = null, mailbox = null } = {},
+) {
   const disabled = !env.INBOX_PASSWORD;
   const csrf = await csrfToken(env);
 
@@ -1233,14 +1623,16 @@ async function renderSettings(env, { values = DEFAULT_SETTINGS, errors = [], out
   const tokenHtml = env.CF_API_TOKEN
     ? ""
     : `<div class="warning" role="alert">
-        <strong>未配置 CF_API_TOKEN，暂时无法检查或配置。</strong>
+        <strong>未配置 CF_API_TOKEN，暂时无法检查、配置或管理邮箱地址。</strong>
         <p>1. 在 Cloudflare 控制台创建 API Token（My Profile → API Tokens → Create Token，可用自定义 token）。</p>
         <p>2. 授予以下权限，范围选择该域名所在的 Account / Zone：</p>
         <ul>
           <li>Zone · Zone · Read（读取 zone）</li>
+          <li>Zone · Zone Settings · Read（读取 Email Routing 状态）</li>
           <li>Zone · Zone Settings · Edit（开启 Email Routing）</li>
           <li>Zone · DNS · Edit（写入 MX / SPF 记录）</li>
-          <li>Zone · Email Routing Rules · Edit（创建收信路由规则）</li>
+          <li>Zone · Email Routing Rules · Read（列出收信地址与 catch-all）</li>
+          <li>Zone · Email Routing Rules · Edit（新建、删除收信规则）</li>
           <li>Account · Workers Scripts · Edit（绑定 Worker 自定义域名）</li>
         </ul>
         <p>3. 在项目目录执行 <code>npx wrangler secret put CF_API_TOKEN</code> 并粘贴 token。token 只存在 Worker 的 secret 中，页面不会显示。</p>
@@ -1277,16 +1669,16 @@ async function renderSettings(env, { values = DEFAULT_SETTINGS, errors = [], out
   return page(
     "域名邮箱设置",
     `<h1>域名邮箱设置</h1>
-    <p class="muted">通过 Cloudflare API 检查并配置收信域名。凭据只从 Worker 的 secret / 变量读取，页面不会显示 API Token。</p>
+    <p class="muted">通过 Cloudflare API 检查并配置收信域名，并管理收信地址。凭据只从 Worker 的 secret / 变量读取，页面不会显示 API Token。</p>
     ${disabledHtml}
     ${tokenHtml}
     ${errorHtml}
     ${formHtml}
-    ${renderOutcome(outcome)}`,
+    ${renderOutcome(outcome)}
+    ${renderMailboxSection(env, csrf, mailbox)}`,
     { logout: !disabled },
   );
 }
-
 
 /* ---------------------------------- helpers --------------------------------- */
 
