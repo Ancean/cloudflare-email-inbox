@@ -74,6 +74,7 @@ export default {
       })),
       rawSize: message.rawSize ?? raw.byteLength,
       parseError,
+      readAt: null,
     };
 
     try {
@@ -211,6 +212,15 @@ export default {
       if (mailMatch && request.method === "GET") {
         const record = await getRecord(env, safeDecode(mailMatch[1]));
         if (!record) return htmlResponse(renderNotFound(), 404);
+        if (!record.readAt) {
+          record.readAt = new Date().toISOString();
+          try {
+            await env.MAILBOX.put(KEY_PREFIX + record.id, JSON.stringify(record));
+            await invalidateListCache();
+          } catch (err) {
+            console.error("Failed to mark email as read:", err);
+          }
+        }
         return htmlResponse(renderDetail(record, showLogout));
       }
       if (mailMatch && request.method === "POST") {
@@ -400,6 +410,7 @@ function toSummary(r) {
     preview: (r.text || "").replace(/\s+/g, " ").trim().slice(0, 240),
     attachments: r.attachments?.length || 0,
     rawSize: r.rawSize ?? null,
+    read: Boolean(r.readAt),
   };
 }
 
@@ -442,11 +453,12 @@ async function renderList(env, url, showLogout = false, nonce = "") {
       const href = "/mail/" + encodeURIComponent(r.id);
       const att =
         r.attachments > 0 ? `<span class="badge">附件 ${r.attachments}</span>` : "";
-      return `<article class="card">
+      const unread = !r.read;
+      return `<article class="card${unread ? " unread" : " read"}">
         <label class="pick"><input type="checkbox" class="pick-box" value="${escapeAttr(r.id)}" /> 选择</label>
         <div class="card-head">
-          <a class="subject" href="${escapeAttr(href)}">${escapeHtml(r.subject || "(无主题)")}</a>
-          ${att}
+          <a class="subject" href="${escapeAttr(href)}">${unread ? `<span class="unread-dot" title="未读"></span>` : ""}${escapeHtml(r.subject || "(无主题)")}</a>
+          ${unread ? `<span class="badge badge-unread">未读</span>` : ""}${att}
         </div>
         <div class="meta">
           <span>发件人：${escapeHtml(r.from || "-")}</span>
@@ -475,7 +487,7 @@ async function renderList(env, url, showLogout = false, nonce = "") {
 
   return page("收件箱", `
     <div class="list-head">
-      <h1>收件箱 <span class="count">${records.length}</span></h1>
+      <h1>收件箱 <span class="count">${records.length}</span>${records.some((r) => !r.read) ? ` <span class="count count-unread">${records.filter((r) => !r.read).length} 未读</span>` : ""}</h1>
       <div class="bulk-bar" data-csrf="${escapeAttr(csrf)}">
         <button type="button" id="bulk-toggle">多选</button>
         <button type="button" id="bulk-all" disabled>全选</button>
@@ -690,6 +702,13 @@ function page(title, bodyHtml, { logout = false, script = "", scriptNonce = "" }
   .subject:hover { color: #2563eb; }
   .badge { font-size: 12px; background: #fef3c7; color: #92400e; border-radius: 999px; padding: 2px 8px; white-space: nowrap; }
   .meta { display: flex; justify-content: space-between; gap: 12px; color: #64748b; font-size: 13px; margin: 8px 0; flex-wrap: wrap; }
+  .card.unread { border-left: 4px solid #2563eb; background: #eff6ff; }
+  .card.unread .subject { font-weight: 700; color: #111827; }
+  .card.read .subject { font-weight: 400; color: #64748b; }
+  .card.read .preview { color: #94a3b8; }
+  .unread-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #2563eb; margin-right: 8px; vertical-align: middle; }
+  .badge-unread { background: #2563eb; color: #fff; }
+  .count-unread { background: #2563eb; color: #fff; }
   .preview { color: #475569; margin: 6px 0 12px; line-height: 1.6; word-break: break-word; }
   .actions { display: flex; justify-content: space-between; align-items: center; }
   .inline-form { margin: 0; }

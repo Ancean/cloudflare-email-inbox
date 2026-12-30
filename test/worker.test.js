@@ -1325,3 +1325,17 @@ test("bulk: list shows multi-select controls; bulk-delete and clear-all work wit
   assert.equal(clear.status, 303);
   assert.equal(env.MAILBOX.store.size, 0);
 });
+
+test("read/unread: new mail is unread, opening detail marks it read", async () => {
+  const env = { MAILBOX: new MockKV() };
+  await seedEmail(env, "hello-read", "body");
+  const list1 = await (await worker.fetch(new Request("http://localhost/"), env)).text();
+  assert.match(list1, /未读/);
+  const id = [...env.MAILBOX.store.keys()][0].replace("mail:", "");
+  const detail = await worker.fetch(new Request(`http://localhost/mail/${encodeURIComponent(id)}`), env);
+  assert.equal(detail.status, 200);
+  const stored = JSON.parse(env.MAILBOX.store.get("mail:" + id));
+  assert.ok(stored.readAt);
+  const list2 = await (await worker.fetch(new Request("http://localhost/?force=1"), env)).text();
+  assert.doesNotMatch(list2, /class="badge badge-unread"/);
+});
