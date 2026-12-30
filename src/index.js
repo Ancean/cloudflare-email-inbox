@@ -203,6 +203,10 @@ export default {
         return json({ ok: true, deleted: id });
       }
 
+      if (request.method === "POST" && (url.pathname === "/bulk-delete" || url.pathname === "/clear-all")) {
+        return await handleBulkDelete(request, env, url);
+      }
+
       const mailMatch = url.pathname.match(/^\/mail\/(.+)$/);
       if (mailMatch && request.method === "GET") {
         const record = await getRecord(env, safeDecode(mailMatch[1]));
@@ -401,9 +405,37 @@ function toSummary(r) {
 
 /* ----------------------------------- views ---------------------------------- */
 
+
+async function handleBulkDelete(request, env, url) {
+  if (!isSameOriginPost(request, url)) {
+    return htmlResponse(renderErrorPage("请求被拒绝", "请求来源与当前站点不一致，已拒绝（CSRF 防护）。"), 403);
+  }
+  let form;
+  try { form = await request.formData(); } catch {
+    return htmlResponse(renderErrorPage("请求无效", "表单解析失败。"), 400);
+  }
+  if (env.INBOX_PASSWORD) {
+    const expected = await csrfToken(env);
+    if (!safeEqual(String(form.get("csrf") ?? ""), expected)) {
+      return htmlResponse(renderErrorPage("请求被拒绝", "表单已失效或缺少 CSRF 令牌，请刷新后重试。"), 403);
+    }
+  }
+  let keys;
+  if (url.pathname === "/clear-all") {
+    keys = await listKeys(env);
+  } else {
+    const ids = form.getAll("id").map(String).filter((id) => id && !id.includes("/"));
+    keys = ids.map((id) => KEY_PREFIX + id);
+  }
+  await Promise.allSettled(keys.map((k) => env.MAILBOX.delete(k)));
+  await invalidateListCache();
+  return Response.redirect(new URL("/", url.origin), 303);
+}
+
 async function renderList(env, url, showLogout = false, nonce = "") {
   const q = (url.searchParams.get("q") || "").trim();
   const { fetchedAt, items: records } = await getList(env, url);
+  const csrf = await csrfToken(env);
 
   const items = records
     .map((r) => {
@@ -411,6 +443,7 @@ async function renderList(env, url, showLogout = false, nonce = "") {
       const att =
         r.attachments > 0 ? `<span class="badge">附件 ${r.attachments}</span>` : "";
       return `<article class="card">
+        <label class="pick"><input type="checkbox" class="pick-box" value="${escapeAttr(r.id)}" /> 选择</label>
         <div class="card-head">
           <a class="subject" href="${escapeAttr(href)}">${escapeHtml(r.subject || "(无主题)")}</a>
           ${att}
@@ -441,7 +474,15 @@ async function renderList(env, url, showLogout = false, nonce = "") {
   const fetchedMs = Date.parse(fetchedAt) || Date.now();
 
   return page("收件箱", `
-    <h1>收件箱 <span class="count">${records.length}</span></h1>
+    <div class="list-head">
+      <h1>收件箱 <span class="count">${records.length}</span></h1>
+      <div class="bulk-bar" data-csrf="${escapeAttr(csrf)}">
+        <button type="button" id="bulk-toggle">多选</button>
+        <button type="button" id="bulk-all" disabled>全选</button>
+        <button type="button" id="bulk-delete" class="danger" disabled>删除</button>
+        <button type="button" id="bulk-clear" class="danger">清空</button>
+      </div>
+    </div>
     <div class="refresh-bar" id="refresh-bar" data-fetched-at="${fetchedMs}">
       <span class="muted">上次刷新：<time datetime="${escapeAttr(fetchedAt)}" data-local>${escapeHtml(formatDate(fetchedAt))}</time></span>
       <span class="muted">每 15 秒自动刷新</span>
@@ -468,6 +509,7 @@ const LIST_SCRIPT = `
   // Pause while the tab is in the background, or while the search box has
   // focus or holds text that has not been submitted yet.
   function shouldPause() {
+    if (document.body.classList.contains("multi")) return true;
     if (document.hidden) return true;
     if (search && document.activeElement === search) return true;
     if (search && search.value !== committed) return true;
@@ -485,6 +527,59 @@ const LIST_SCRIPT = `
   document.addEventListener("visibilitychange", function () {
     if (!document.hidden && Date.now() - fetchedAt >= INTERVAL_MS) refresh();
   });
+
+  var multi = false;
+  var toggle = document.getElementById("bulk-toggle");
+  var allBtn = document.getElementById("bulk-all");
+  var delBtn = document.getElementById("bulk-delete");
+  var clearBtn = document.getElementById("bulk-clear");
+  var barEl = document.querySelector(".bulk-bar");
+  function boxes() { return Array.prototype.slice.call(document.querySelectorAll(".pick-box")); }
+  function syncBulk() {
+    document.body.classList.toggle("multi", multi);
+    var checked = boxes().filter(function (b) { return b.checked; }).length;
+    if (allBtn) allBtn.disabled = !multi;
+    if (delBtn) { delBtn.disabled = !multi || checked === 0; delBtn.textContent = checked ? "删除(" + checked + ")" : "删除"; }
+    if (toggle) toggle.textContent = multi ? "取消多选" : "多选";
+  }
+  function submitBulk(path, ids) {
+    var form = document.createElement("form");
+    form.method = "post"; form.action = path;
+    var csrf = document.createElement("input");
+    csrf.type = "hidden"; csrf.name = "csrf";
+    csrf.value = barEl ? barEl.getAttribute("data-csrf") || "" : "";
+    form.appendChild(csrf);
+    ids.forEach(function (id) {
+      var input = document.createElement("input");
+      input.type = "hidden"; input.name = "id"; input.value = id;
+      form.appendChild(input);
+    });
+    document.body.appendChild(form);
+    form.submit();
+  }
+  if (toggle) toggle.addEventListener("click", function () {
+    multi = !multi;
+    if (!multi) boxes().forEach(function (b) { b.checked = false; });
+    syncBulk();
+  });
+  if (allBtn) allBtn.addEventListener("click", function () {
+    var bs = boxes();
+    var target = bs.some(function (b) { return !b.checked; });
+    bs.forEach(function (b) { b.checked = target; });
+    syncBulk();
+  });
+  boxes().forEach(function (b) { b.addEventListener("change", syncBulk); });
+  if (delBtn) delBtn.addEventListener("click", function () {
+    var ids = boxes().filter(function (b) { return b.checked; }).map(function (b) { return b.value; });
+    if (!ids.length) return;
+    if (!confirm("确定删除选中的 " + ids.length + " 封邮件？")) return;
+    submitBulk("/bulk-delete", ids);
+  });
+  if (clearBtn) clearBtn.addEventListener("click", function () {
+    if (!confirm("确定清空收件箱全部邮件？此操作不可恢复。")) return;
+    submitBulk("/clear-all", []);
+  });
+  syncBulk();
 
   document.querySelectorAll("time[data-local]").forEach(function (el) {
     var d = new Date(el.getAttribute("datetime"));
@@ -622,6 +717,11 @@ function page(title, bodyHtml, { logout = false, script = "", scriptNonce = "" }
   .login-form button { width: 100%; }
   .login-box .warning { margin-top: 16px; }
   .topbar-link { display: inline-block; padding: 8px 14px; color: #475569; text-decoration: none; font-size: 14px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; }
+  .list-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .bulk-bar { display: flex; gap: 8px; flex-wrap: wrap; }
+  .bulk-bar button:disabled { opacity: .45; cursor: default; }
+  .pick { display: none; font-size: 13px; color: #475569; margin-bottom: 8px; cursor: pointer; }
+  body.multi .pick { display: block; }
   .refresh-bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 0 0 16px; font-size: 13px; }
   a.btn { display: inline-block; padding: 8px 16px; border-radius: 8px; background: #2563eb; color: #fff; text-decoration: none; font-size: 14px; }
   .settings-form { display: flex; flex-direction: column; gap: 10px; background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 20px; }

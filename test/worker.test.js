@@ -1286,3 +1286,40 @@ test("retention: a failed delete does not fail delivery and is retried on the ne
     restoreClock();
   }
 });
+
+test("bulk: list shows multi-select controls; bulk-delete and clear-all work with CSRF", async () => {
+  const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret" };
+  const cookie = await loginCookieFor(env);
+  await seedEmail(env, "one", "a");
+  await seedEmail(env, "two", "b");
+  await seedEmail(env, "three", "c");
+  const list = await worker.fetch(new Request("http://localhost/", { headers: { Cookie: cookie } }), env);
+  const html = await list.text();
+  for (const label of ["多选", "全选", "删除", "清空"]) assert.match(html, new RegExp(label));
+  const csrf = html.match(/data-csrf="([0-9a-f]+)"/)[1];
+  const ids = [...env.MAILBOX.store.keys()].map((k) => k.replace("mail:", ""));
+
+  const bad = await worker.fetch(new Request("http://localhost/bulk-delete", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie },
+    body: new URLSearchParams([["csrf", "0".repeat(64)], ["id", ids[0]]]).toString(),
+  }), env);
+  assert.equal(bad.status, 403);
+  assert.equal(env.MAILBOX.store.size, 3);
+
+  const del = await worker.fetch(new Request("http://localhost/bulk-delete", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie },
+    body: new URLSearchParams([["csrf", csrf], ["id", ids[0]], ["id", ids[1]]]).toString(),
+  }), env);
+  assert.equal(del.status, 303);
+  assert.equal(env.MAILBOX.store.size, 1);
+
+  const clear = await worker.fetch(new Request("http://localhost/clear-all", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie },
+    body: new URLSearchParams([["csrf", csrf]]).toString(),
+  }), env);
+  assert.equal(clear.status, 303);
+  assert.equal(env.MAILBOX.store.size, 0);
+});
