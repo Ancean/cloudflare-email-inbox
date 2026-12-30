@@ -95,6 +95,7 @@ npx wrangler secret put CF_API_TOKEN      # 粘贴上一步的 token
 ```
 
 `CF_ACCOUNT_ID` 和 `CF_ZONE_ID` 是非机密变量，已在 `wrangler.jsonc` 的 `vars` 中声明且默认留空：
+- `MAIL_DOMAIN`（可选）：设置页默认域名；不填则按访问域名自动推导（如 ems.xx.com → xx.com），设置页里也可手动改成任意域名。
 
 - `CF_ZONE_ID`：留空时按域名自动查找。若填写，必须是该域名的 zone ID，否则设置页会拒绝。
 - `CF_ACCOUNT_ID`：留空时从 zone 信息中读取。

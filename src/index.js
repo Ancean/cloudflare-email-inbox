@@ -1546,16 +1546,17 @@ function renderMailboxSection(env, csrf, mailbox) {
 /* ---------------------------------- handlers -------------------------------- */
 
 // GET /settings. ?domain= chooses which domain's mailboxes to list.
-function domainFromHostname(hostname) {
+function domainFromHostname(hostname, env) {
   const parts = String(hostname || "").toLowerCase().split(".").filter(Boolean);
   if (parts.length >= 3 && !hostname.endsWith(".workers.dev")) return parts.slice(1).join(".");
   if (parts.length === 2) return parts.join(".");
-  return DEFAULT_SETTINGS.domain;
+  // Optional MAIL_DOMAIN variable sets the default for workers.dev/localhost.
+  return normalizeDomain(env?.MAIL_DOMAIN || "") || DEFAULT_SETTINGS.domain;
 }
 
 async function settingsPageForGet(env, url) {
   const raw = url.searchParams.get("domain");
-  const domain = raw === null ? domainFromHostname(url.hostname) : normalizeDomain(raw);
+  const domain = raw === null ? domainFromHostname(url.hostname, env) : normalizeDomain(raw);
   if (!isValidDomain(domain)) {
     return renderSettings(env, {
       mailbox: { domain: DEFAULT_SETTINGS.domain, notice: fail("域名格式不正确，例如 xx.com。") },
