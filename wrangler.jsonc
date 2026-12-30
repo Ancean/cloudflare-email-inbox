@@ -7,14 +7,14 @@
   "kv_namespaces": [
     {
       "binding": "MAILBOX",
-      "id": "3794d7b24f2d4db4be3e09eac8a4bbd9",
-      "preview_id": "3794d7b24f2d4db4be3e09eac8a4bbd9"
+      "id": "3794e3fb3c33440da656c4c302198be3",
+      "preview_id": "3794e3fb3c33440da656c4c302198be3"
     }
   ],
   "vars": {
+    "MAIL_DOMAIN": "dounitest.fun",
     "FORWARD_TO": "",
     "CF_ACCOUNT_ID": "0f7d05b88b3dae4059568a7fcb1767fe",
     "CF_ZONE_ID": "f7cc39bce13edc1cd4bd7a5187223d57"
   }
 }
-// Deployed via Cloudflare Workers Builds
