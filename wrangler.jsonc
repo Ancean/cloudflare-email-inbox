@@ -3,21 +3,17 @@
   "name": "cloudflare-email-inbox",
   "main": "src/index.js",
   "compatibility_date": "2026-12-01",
-  "observability": {
-    "enabled": true
-  },
+  "observability": { "enabled": true },
   "kv_namespaces": [
     {
       "binding": "MAILBOX",
-      "id": "f0e823b6b3e6469b8cb13ded4e0e4d4f",
-      "preview_id": "f0e823b6b3e6469b8cb13ded4e0e4d4f"
+      "id": "3794d7b24f2d4db4be3e09eac8a4bbd9",
+      "preview_id": "3794d7b24f2d4db4be3e09eac8a4bbd9"
     }
   ],
-  // 设置页（/settings）使用的非机密变量。留空则自动查找。
-  // API Token 不在这里：请用 `npx wrangler secret put CF_API_TOKEN` 设置 secret。
   "vars": {
     "FORWARD_TO": "",
-    "CF_ACCOUNT_ID": "",
-    "CF_ZONE_ID": ""
+    "CF_ACCOUNT_ID": "0f7d05b88b3dae4059568a7fcb1767fe",
+    "CF_ZONE_ID": "f7cc39bce13edc1cd4bd7a5187223d57"
   }
 }
