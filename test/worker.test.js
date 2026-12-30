@@ -409,22 +409,22 @@ test("list cache: repeat refreshes hit the cache, force=1 bypasses it, ?q= is ca
 
     const miss = await worker.fetch(new Request("http://localhost/"), env);
     assert.match(await miss.text(), /second/);
-    assert.equal(env.MAILBOX.listCalls, reads + 1);
+    assert.equal(env.MAILBOX.listCalls, reads, "list reads the one-key index, no KV scan");
 
     // Automatic refresh with nothing changed: served from cache, no KV scan.
     const hit = await worker.fetch(new Request("http://localhost/"), env);
     assert.match(await hit.text(), /second/);
-    assert.equal(env.MAILBOX.listCalls, reads + 1, "cache hit must not scan KV");
+    assert.equal(env.MAILBOX.listCalls, reads, "cache hit must not scan KV");
 
     // Manual refresh bypasses the cache.
     await worker.fetch(new Request("http://localhost/?force=1"), env);
-    assert.equal(env.MAILBOX.listCalls, reads + 2);
+    assert.equal(env.MAILBOX.listCalls, reads);
 
     // Each search query has its own entry.
     await worker.fetch(new Request("http://localhost/?q=two"), env);
-    assert.equal(env.MAILBOX.listCalls, reads + 3);
+    assert.equal(env.MAILBOX.listCalls, reads);
     await worker.fetch(new Request("http://localhost/?q=two"), env);
-    assert.equal(env.MAILBOX.listCalls, reads + 3);
+    assert.equal(env.MAILBOX.listCalls, reads);
   } finally {
     restore();
   }
@@ -1221,19 +1221,19 @@ test("retention: 105 arrivals leave exactly the newest 100 and delete the oldest
   }
 });
 
-test("retention: at steady state each arrival costs one list, one put and one delete", async () => {
+test("retention: at steady state each arrival costs no list scan and one delete", async () => {
   const restoreClock = withMonotonicClock();
   try {
     const env = { MAILBOX: new MockKV() };
     for (let i = 0; i < 100; i++) await seedEmail(env, `full-${i}`, "x");
-    assert.equal(env.MAILBOX.store.size, 100);
+    assert.equal(env.MAILBOX.store.size, 101); // 100 mails + index key
 
     const lists = env.MAILBOX.listCalls;
     const deletes = env.MAILBOX.deleteCalls;
     await seedEmail(env, "overflow", "x");
-    assert.equal(env.MAILBOX.listCalls - lists, 1, "retention check is a single list");
+    assert.equal(env.MAILBOX.listCalls - lists, 0, "retention uses the index, no list scan");
     assert.equal(env.MAILBOX.deleteCalls - deletes, 1, "only the single excess message is deleted");
-    assert.equal(env.MAILBOX.store.size, 100);
+    assert.equal(env.MAILBOX.store.size, 101);
     assert.equal((await storedSubjects(env)).at(-1), "overflow");
   } finally {
     restoreClock();
@@ -1280,10 +1280,10 @@ test("retention: a failed delete does not fail delivery and is retried on the ne
     };
     // Must resolve normally even though the trim delete failed.
     await seedEmail(env, "during-error", "x");
-    assert.equal(env.MAILBOX.store.size, 101);
+    assert.equal(env.MAILBOX.store.size, 102); // orphan record + index
 
     await seedEmail(env, "after-error", "x");
-    assert.equal(env.MAILBOX.store.size, 100);
+    assert.equal(env.MAILBOX.store.size, 102);
   } finally {
     restoreClock();
   }
@@ -1299,7 +1299,7 @@ test("bulk: list shows multi-select controls; bulk-delete and clear-all work wit
   const html = await list.text();
   for (const label of ["多选", "全选", "删除", "清空"]) assert.match(html, new RegExp(label));
   const csrf = html.match(/data-csrf="([0-9a-f]+)"/)[1];
-  const ids = [...env.MAILBOX.store.keys()].map((k) => k.replace("mail:", ""));
+  const ids = [...env.MAILBOX.store.keys()].filter((k) => k.startsWith("mail:")).map((k) => k.replace("mail:", ""));
 
   const bad = await worker.fetch(new Request("http://localhost/bulk-delete", {
     method: "POST",
@@ -1307,7 +1307,7 @@ test("bulk: list shows multi-select controls; bulk-delete and clear-all work wit
     body: new URLSearchParams([["csrf", "0".repeat(64)], ["id", ids[0]]]).toString(),
   }), env);
   assert.equal(bad.status, 403);
-  assert.equal(env.MAILBOX.store.size, 3);
+  assert.equal(env.MAILBOX.store.size, 4);
 
   const del = await worker.fetch(new Request("http://localhost/bulk-delete", {
     method: "POST",
@@ -1315,7 +1315,7 @@ test("bulk: list shows multi-select controls; bulk-delete and clear-all work wit
     body: new URLSearchParams([["csrf", csrf], ["id", ids[0]], ["id", ids[1]]]).toString(),
   }), env);
   assert.equal(del.status, 303);
-  assert.equal(env.MAILBOX.store.size, 1);
+  assert.equal(env.MAILBOX.store.size, 2);
 
   const clear = await worker.fetch(new Request("http://localhost/clear-all", {
     method: "POST",
@@ -1323,7 +1323,7 @@ test("bulk: list shows multi-select controls; bulk-delete and clear-all work wit
     body: new URLSearchParams([["csrf", csrf]]).toString(),
   }), env);
   assert.equal(clear.status, 303);
-  assert.equal(env.MAILBOX.store.size, 0);
+  assert.equal(env.MAILBOX.store.size, 1); // only the empty index key remains
 });
 
 test("read/unread: new mail is unread, opening detail marks it read", async () => {

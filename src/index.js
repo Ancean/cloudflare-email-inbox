@@ -25,6 +25,7 @@ import PostalMime from "postal-mime";
  */
 
 const KEY_PREFIX = "mail:";
+const INDEX_KEY = "index:emails"; // one-key summary index: list reads cost 1 KV get
 const LIST_LIMIT = 100;
 const SCAN_LIMIT = 1000; // KV list scan cap for this starter project
 const MAX_EMAILS = 100;  // retention cap: only the newest MAX_EMAILS messages are kept
@@ -87,12 +88,17 @@ export default {
     // Retention and cache invalidation run after the message is safely stored.
     // A failure here is logged, not thrown, so it can't cause a bounce.
     try {
-      const removed = await enforceRetention(env);
-      if (removed > 0) {
-        console.log(JSON.stringify({ event: "retention_trimmed", removed, keep: MAX_EMAILS }));
+      const items = await readIndex(env);
+      const next = [toSummary(record), ...items.filter((i) => i.id !== record.id)];
+      const excess = next.splice(MAX_EMAILS);
+      await writeIndex(env, next);
+      if (excess.length) {
+        await Promise.allSettled(excess.map((i) => env.MAILBOX.delete(KEY_PREFIX + i.id)));
+        console.log(JSON.stringify({ event: "retention_trimmed", removed: excess.length, keep: MAX_EMAILS }));
       }
     } catch (err) {
-      console.error("Retention check failed (retried on next email):", err);
+      console.error("Index update failed (rebuilt on next list):", err);
+      try { await env.MAILBOX.delete(INDEX_KEY); } catch {}
     }
     await invalidateListCache();
 
@@ -200,6 +206,7 @@ export default {
       if (apiMatch && request.method === "DELETE") {
         const id = safeDecode(apiMatch[1]);
         await env.MAILBOX.delete(KEY_PREFIX + id);
+        await removeFromIndex(env, [id]);
         await invalidateListCache();
         return json({ ok: true, deleted: id });
       }
@@ -216,6 +223,8 @@ export default {
           record.readAt = new Date().toISOString();
           try {
             await env.MAILBOX.put(KEY_PREFIX + record.id, JSON.stringify(record));
+            const items = await readIndex(env);
+            await writeIndex(env, items.map((i) => (i.id === record.id ? { ...i, read: true } : i)));
             await invalidateListCache();
           } catch (err) {
             console.error("Failed to mark email as read:", err);
@@ -227,6 +236,7 @@ export default {
         // Form-friendly delete from the UI.
         const id = safeDecode(mailMatch[1]);
         await env.MAILBOX.delete(KEY_PREFIX + id);
+        await removeFromIndex(env, [id]);
         await invalidateListCache();
         return Response.redirect(new URL("/", url.origin), 303);
       }
@@ -257,6 +267,35 @@ async function listKeys(env) {
     cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor && keys.length < SCAN_LIMIT);
   return keys;
+}
+
+
+// Summary index stored in a single KV key. Listing/searching reads only this
+// key (1 get) instead of listing keys + reading every record, which burned
+// the free-tier KV quota. Rebuilt once from records if missing (migration).
+async function readIndex(env) {
+  try {
+    const items = await env.MAILBOX.get(INDEX_KEY, "json");
+    if (Array.isArray(items)) return items;
+  } catch {}
+  const keys = await listKeys(env);
+  if (keys.length > MAX_EMAILS) {
+    await Promise.allSettled(keys.slice(0, keys.length - MAX_EMAILS).map((k) => env.MAILBOX.delete(k)));
+  }
+  const records = await listRecords(env, "");
+  const items = records.map(toSummary);
+  try { await env.MAILBOX.put(INDEX_KEY, JSON.stringify(items)); } catch {}
+  return items;
+}
+
+async function writeIndex(env, items) {
+  await env.MAILBOX.put(INDEX_KEY, JSON.stringify(items.slice(0, MAX_EMAILS)));
+}
+
+async function removeFromIndex(env, ids) {
+  const drop = new Set(ids);
+  const items = await readIndex(env);
+  await writeIndex(env, items.filter((i) => !drop.has(i.id)));
 }
 
 async function listRecords(env, rawQ) {
@@ -355,11 +394,13 @@ async function getList(env, url) {
     }
   }
 
-  const records = await listRecords(env, q);
-  const payload = {
-    fetchedAt: new Date().toISOString(),
-    items: records.map(toSummary),
-  };
+  const all = await readIndex(env);
+  const ql = q.toLowerCase();
+  const items = (ql
+    ? all.filter((i) => [i.subject, i.from, i.to, i.preview].join("\n").toLowerCase().includes(ql))
+    : all
+  ).slice(0, LIST_LIMIT);
+  const payload = { fetchedAt: new Date().toISOString(), items };
 
   if (cache && key) {
     try {
@@ -431,14 +472,15 @@ async function handleBulkDelete(request, env, url) {
       return htmlResponse(renderErrorPage("请求被拒绝", "表单已失效或缺少 CSRF 令牌，请刷新后重试。"), 403);
     }
   }
-  let keys;
   if (url.pathname === "/clear-all") {
-    keys = await listKeys(env);
+    const items = await readIndex(env);
+    await Promise.allSettled(items.map((i) => env.MAILBOX.delete(KEY_PREFIX + i.id)));
+    await writeIndex(env, []);
   } else {
     const ids = form.getAll("id").map(String).filter((id) => id && !id.includes("/"));
-    keys = ids.map((id) => KEY_PREFIX + id);
+    await Promise.allSettled(ids.map((id) => env.MAILBOX.delete(KEY_PREFIX + id)));
+    await removeFromIndex(env, ids);
   }
-  await Promise.allSettled(keys.map((k) => env.MAILBOX.delete(k)));
   await invalidateListCache();
   return Response.redirect(new URL("/", url.origin), 303);
 }
