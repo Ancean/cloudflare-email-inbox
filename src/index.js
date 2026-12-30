@@ -739,6 +739,9 @@ function page(title, bodyHtml, { logout = false, script = "", scriptNonce = "" }
   .warning p { margin: 8px 0 0; }
   .warning code, .muted code, .alert-danger code { background: rgba(0,0,0,0.05); padding: 1px 6px; border-radius: 6px; }
   .mail-table th, .mail-table td { vertical-align: middle; }
+  .rule-scroll { max-height: 420px; overflow-y: auto; border: 1px solid #e5e7eb; border-radius: 12px; background: #fff; }
+  .rule-scroll .mail-table { border: 0; border-radius: 0; }
+  .rule-scroll .mail-table tr:first-child td { position: sticky; top: 0; background: #f8fafc; z-index: 1; }
   .mail-table tr:first-child td { background: #f8fafc; }
   .inline-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; }
   .inline-row input { padding: 9px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; min-width: 200px; }
@@ -1477,11 +1480,18 @@ function renderRuleTable(listing, csrf, domain) {
   if (!rows) {
     return `<p class="muted">该域名下暂无 Email Routing 规则。</p>`;
   }
-  return `<p class="muted">${escapeHtml(count)}</p>
-    <table class="meta-table mail-table">
+  return `<p class="muted" id="rule-count">${escapeHtml(count)}</p>
+    <div class="inline-row">
+      <label for="rule-filter">快速筛选</label>
+      <input id="rule-filter" type="search" placeholder="输入邮箱地址关键词…" autocomplete="off" />
+    </div>
+    <div class="rule-scroll">
+    <table class="meta-table mail-table" id="rule-table">
       <tr><td><strong>收信地址</strong></td><td><strong>规则名</strong></td><td><strong>状态</strong></td><td><strong>动作</strong></td><td><strong>操作</strong></td></tr>
       ${rows}
-    </table>`;
+    </table>
+    </div>
+    <p class="muted" id="rule-empty" hidden>没有匹配的邮箱地址。</p>`;
 }
 
 function renderDeleteConfirm(csrf, confirm) {
@@ -1782,9 +1792,32 @@ async function renderSettings(
     ${errorHtml}
     ${renderOutcome(outcome)}
     ${renderMailboxSection(env, csrf, mailbox)}`,
-    { logout: !disabled },
+    { logout: !disabled, script: SETTINGS_SCRIPT, scriptNonce: newNonce() },
   );
 }
+
+
+const SETTINGS_SCRIPT = `
+(function () {
+  var input = document.getElementById("rule-filter");
+  var table = document.getElementById("rule-table");
+  if (!input || !table) return;
+  var rows = Array.prototype.slice.call(table.querySelectorAll("tr[data-rule]"));
+  var count = document.getElementById("rule-count");
+  var empty = document.getElementById("rule-empty");
+  input.addEventListener("input", function () {
+    var q = input.value.trim().toLowerCase();
+    var shown = 0;
+    rows.forEach(function (row) {
+      var hit = !q || row.textContent.toLowerCase().indexOf(q) !== -1;
+      row.style.display = hit ? "" : "none";
+      if (hit) shown++;
+    });
+    if (count) count.textContent = q ? "筛选到 " + shown + " / " + rows.length + " 条收信规则。" : "共 " + rows.length + " 条收信规则（已读取全部分页）。";
+    if (empty) empty.hidden = shown !== 0;
+  });
+})();
+`;
 
 /* ---------------------------------- helpers --------------------------------- */
 
@@ -1807,7 +1840,8 @@ function htmlResponse(html, status = 200, { scriptNonce = "" } = {}) {
   ];
   // Scripts are blocked everywhere except the list page, which carries a
   // per-response nonce. Mail content is always HTML-escaped, so it can't inject.
-  if (scriptNonce) directives.splice(1, 0, `script-src 'nonce-${scriptNonce}'`);
+  const nonce = scriptNonce || (html.match(/<script nonce="([A-Za-z0-9]+)">/) || [])[1] || "";
+  if (nonce) directives.splice(1, 0, `script-src 'nonce-${nonce}'`);
   return new Response(html, {
     status,
     headers: {

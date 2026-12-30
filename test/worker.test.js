@@ -987,6 +987,8 @@ test("mailbox: catch-all is hidden from the list and cannot be deleted", async (
   try {
     const { html } = await getSettings(env, cookie);
     assert.doesNotMatch(html, /所有未匹配到具体规则的邮件/);
+    assert.match(html, /id="rule-filter"/);
+    assert.match(html, /class="rule-scroll"/);
     assert.equal((html.match(/value="delete_ask"/g) || []).length, 1, "only the normal rule is deletable");
 
     const res = await settingsPost(env, cookie, { csrf, action: "delete_ask", domain: "ids.loc.cc", ruleId: "catchall1" });
