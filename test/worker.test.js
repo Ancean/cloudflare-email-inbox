@@ -370,7 +370,7 @@ async function loginCookieFor(env) {
 
 async function getSettings(env, cookie) {
   const res = await worker.fetch(
-    new Request("http://localhost/settings", { headers: { Cookie: cookie } }),
+    new Request("http://localhost/settings?domain=ids.loc.cc", { headers: { Cookie: cookie } }),
     env,
   );
   return { status: res.status, html: await res.text() };

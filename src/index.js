@@ -926,9 +926,9 @@ const CF_API = "https://api.cloudflare.com/client/v4";
 // custom domain point at.
 const WORKER_NAME = "cloudflare-email-inbox";
 const DEFAULT_SETTINGS = {
-  domain: "ids.loc.cc",
+  domain: "xx.com",
   localPart: "ems",
-  inboxUrl: "https://ems.ids.loc.cc/",
+  inboxUrl: "https://ems.xx.com/",
 };
 const CSRF_MESSAGE = "settings-csrf-v1";
 const RULES_PER_PAGE = 50; // maximum allowed by the routing rules list endpoint
@@ -1055,7 +1055,7 @@ function parseSettingsForm(form) {
   const inboxUrl = String(form.get("inboxUrl") ?? "").trim();
 
   if (!isValidDomain(domain)) {
-    errors.push("域名格式不正确，例如 ids.loc.cc。");
+    errors.push("域名格式不正确，例如 xx.com。");
   }
   if (!isValidLocalPart(localPart)) {
     errors.push("收信地址的本地部分只能包含字母、数字和 . _ + -，例如 ems。");
@@ -1078,11 +1078,11 @@ function parseSettingsForm(form) {
     !parsed.search &&
     !parsed.hash;
   if (!urlOk) {
-    errors.push("收件箱访问地址必须是 https:// 开头、不带端口和路径的网址，例如 https://ems.ids.loc.cc/");
+    errors.push("收件箱访问地址必须是 https:// 开头、不带端口和路径的网址，例如 https://ems.xx.com/");
   } else {
     host = parsed.hostname.toLowerCase();
     if (!domain || !host.endsWith("." + domain)) {
-      errors.push(`收件箱访问地址必须是 ${domain || "该域名"} 的子域名，例如 ems.${domain || "ids.loc.cc"}。`);
+      errors.push(`收件箱访问地址必须是 ${domain || "该域名"} 的子域名，例如 ems.${domain || "xx.com"}。`);
     }
   }
 
@@ -1546,12 +1546,19 @@ function renderMailboxSection(env, csrf, mailbox) {
 /* ---------------------------------- handlers -------------------------------- */
 
 // GET /settings. ?domain= chooses which domain's mailboxes to list.
+function domainFromHostname(hostname) {
+  const parts = String(hostname || "").toLowerCase().split(".").filter(Boolean);
+  if (parts.length >= 3 && !hostname.endsWith(".workers.dev")) return parts.slice(1).join(".");
+  if (parts.length === 2) return parts.join(".");
+  return DEFAULT_SETTINGS.domain;
+}
+
 async function settingsPageForGet(env, url) {
   const raw = url.searchParams.get("domain");
-  const domain = raw === null ? DEFAULT_SETTINGS.domain : normalizeDomain(raw);
+  const domain = raw === null ? domainFromHostname(url.hostname) : normalizeDomain(raw);
   if (!isValidDomain(domain)) {
     return renderSettings(env, {
-      mailbox: { domain: DEFAULT_SETTINGS.domain, notice: fail("域名格式不正确，例如 ids.loc.cc。") },
+      mailbox: { domain: DEFAULT_SETTINGS.domain, notice: fail("域名格式不正确，例如 xx.com。") },
     });
   }
   return renderSettings(env, { mailbox: await mailboxFor(env, domain) });
